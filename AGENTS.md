@@ -34,7 +34,7 @@ pyinstaller --onefile --console --name TrayNotify_v2.0 --add-data "nacos.ico;." 
 | 文件 | 职责 |
 |---|---|
 | `main.py` | 入口。`TrayNotifyApp` 编排两个通知源、主窗口来源切换、托盘、设置与通知中心。内联定义了 `SettingsDialog`（tkinter）和 `ServiceListPopup`。 |
-| `nacos_client.py` | Nacos **v3** Open API 客户端（`/v3/...`）。仅用 `urllib`。token 生命周期 20 分钟，硬编码于 line 47。403 时自动重登。 |
+| `nacos_client.py` | Nacos **v3** Open API 客户端（`/v3/...`）。仅用 `urllib`。支持服务端 `/v3/admin` 与 Nacos 3 控制台 `/v3/console` 自动回退；测试连接会实际读取服务列表。token 生命周期 20 分钟，硬编码于 line 47。403 时自动重登。 |
 | `jenkins_client.py` | Jenkins REST 客户端（Basic Auth）。递归展开文件夹/多分支，读取 `lastBuild` 与 `changeSet`，筛选有效提交。 |
 | `jenkins_monitor.py` | Jenkins 独立轮询线程：基线、构建开始/结束事件、提交去重、连接失败降级，状态写 `jenkins_state.json`。 |
 | `notifier.py` | 通知中心与三种自绘气泡（卡片浮窗、强调渐变、极简横幅）；默认样式走系统托盘气泡。跟随主题语义色。 |

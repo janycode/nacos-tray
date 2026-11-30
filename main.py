@@ -236,7 +236,7 @@ CHANGELOG = [
     ("v2.2.0", "TrayNotify_v2.2.0.exe", [
         "新增自动更新：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启，失败自动回滚",
         "新增发布门禁：标签、程序版本与更新记录必须一致，Release 必须附带版本化 exe 与 SHA256SUMS.txt",
-        "适配 Nacos v3 Open API，兼容根路径与 /nacos 前缀两种部署",
+        "适配 Nacos v3 Open API，兼容服务端与管理控制台端口，并自动识别根路径或 /nacos 前缀",
         "Jenkins 新增卡片视图：按文件夹分组展示构建任务，与 Nacos 共用视图模式",
         "外观设置新增 Jenkins 卡片字段配置，名称字号等设置两个来源共用",
         "搜索同时匹配 Jenkins 任务名、备注、项目与分支",
@@ -2242,12 +2242,17 @@ class SettingsDialog:
         def done(status, payload):
             if status == "error":
                 self._set_conn_status(SOURCE_NACOS, False, str(payload))
-            elif payload:
-                self._set_conn_status(SOURCE_NACOS, True, "")
-            else:
-                self._set_conn_status(SOURCE_NACOS, False, "登录失败，请检查配置")
+                return
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                message = (payload or {}).get("message") if isinstance(payload, dict) else ""
+                self._set_conn_status(
+                    SOURCE_NACOS, False, message or "登录失败，请检查配置")
+                return
+            count = int(payload.get("count") or 0)
+            message = ("，共发现 " + str(count) + " 个服务") if count else "，当前命名空间没有服务"
+            self._set_conn_status(SOURCE_NACOS, True, message)
 
-        self._run_async(client.login, done)
+        self._run_async(client.test_connection, done)
 
     def _test_jenkins_connection(self):
         url = self.jenkins_url_var.get().strip()

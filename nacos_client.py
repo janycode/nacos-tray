@@ -42,6 +42,7 @@ class NacosClient:
         self._base_urls = [self.base_url]
         if not context:
             self._base_urls.append(f"http://{ip}:{port}/nacos/v3")
+        self.api_prefix = "/admin/ns"
         self.token = None
         self.token_expire_time = 0
         self._request_lock = threading.Lock()
@@ -106,7 +107,8 @@ class NacosClient:
             req.add_header("accessToken", self.token)
             req.add_header("authorization", f"Bearer {self.token}")
 
-    def _request(self, method, path, params=None, data=None, content_type=None, _retry_count=0):
+    def _request(self, method, path, params=None, data=None, content_type=None,
+                 _retry_count=0, _retry_server_error=True):
         url = f"{self.base_url}{path}"
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -153,11 +155,15 @@ class NacosClient:
             except:
                 pass
             log(f"HTTP Error {e.code}: {error_body[:500]}")
-            if e.code in (401, 403, 500) and _retry_count < _MAX_RETRY:
+            retryable = e.code in (401, 403) or (
+                e.code == 500 and _retry_server_error)
+            if retryable and _retry_count < _MAX_RETRY:
                 log(f"Re-logging in and retrying... (attempt {_retry_count + 1}/{_MAX_RETRY})")
                 self.token = None
                 if self.login():
-                    return self._request(method, path, params, data, content_type, _retry_count + 1)
+                    return self._request(
+                        method, path, params, data, content_type,
+                        _retry_count + 1, _retry_server_error)
             raise
         except Exception:
             raise
@@ -174,7 +180,41 @@ class NacosClient:
         }
         if self.namespace:
             params["namespaceId"] = self.namespace
-        return self._request("GET", "/admin/ns/service/list", params=params)
+        try:
+            return self._request("GET", self.api_prefix + "/service/list",
+                                 params=params, _retry_server_error=False)
+        except urllib.error.HTTPError as e:
+            if self.api_prefix != "/admin/ns" or e.code not in (404, 500):
+                raise
+            log("Admin API unavailable; falling back to console API")
+            previous = self.api_prefix
+            self.api_prefix = "/console/ns"
+            try:
+                return self._request(
+                    "GET", self.api_prefix + "/service/list",
+                    params=params, _retry_server_error=False)
+            except Exception:
+                self.api_prefix = previous
+                raise
+
+    def test_connection(self):
+        """登录并读取服务列表，验证实际监控接口和权限。"""
+        if not self.ensure_login():
+            return {"ok": False, "count": 0, "message": "登录失败，请检查账号密码"}
+        try:
+            payload = self.get_service_list(page_size=1)
+        except Exception as exc:
+            return {"ok": False, "count": 0, "message": str(exc)}
+        page = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(page, dict):
+            return {"ok": True, "count": 0, "message": ""}
+        items = page.get("pageItems") or []
+        total = page.get("totalCount")
+        try:
+            count = int(total)
+        except (TypeError, ValueError):
+            count = len(items)
+        return {"ok": True, "count": count, "message": ""}
 
     def get_instance_list(self, service_name, group_name="DEFAULT_GROUP", cluster_name=None):
         if cluster_name is None:
@@ -189,7 +229,8 @@ class NacosClient:
         }
         if self.namespace:
             params["namespaceId"] = self.namespace
-        return self._request("GET", "/admin/ns/instance/list", params=params)
+        return self._request("GET", self.api_prefix + "/instance/list",
+                             params=params)
 
     def update_instance_status(self, service_name, ip, port, enabled=True,
                               cluster_name=None, group_name="DEFAULT_GROUP",
@@ -212,7 +253,7 @@ class NacosClient:
         if self.namespace:
             params["namespaceId"] = self.namespace
         body = urllib.parse.urlencode(params).encode("utf-8")
-        return self._request("PUT", "/admin/ns/instance", data=body,
+        return self._request("PUT", self.api_prefix + "/instance", data=body,
                            content_type="application/x-www-form-urlencoded")
 
     def get_all_services_with_status(self):

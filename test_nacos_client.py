@@ -22,6 +22,12 @@ class FakeNacosHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_PUT(self):
+        self.server.put_paths.append(self.path)
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        self._send_json(200, {"code": 0, "data": "ok"})
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
@@ -33,37 +39,67 @@ class FakeNacosHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"message": "not found"})
 
+    def _instance(self):
+        return {
+            "instanceId": "svc-127.0.0.1-8080",
+            "serviceName": "svc",
+            "ip": "127.0.0.1",
+            "port": 8080,
+            "enabled": True,
+            "healthy": self.server.state["online"],
+            "weight": 1,
+            "clusterName": "ShenZhen",
+            "ephemeral": True,
+            "metadata": {},
+        }
+
+    def _service_page(self):
+        return {
+            "code": 0,
+            "data": {
+                "pageItems": [{"name": "svc", "groupName": "DEFAULT_GROUP"}],
+                "totalCount": 1,
+            },
+        }
+
     def do_GET(self):
         self.server.bad_paths.append(self.path)
+        surface = self.server.state["api_surface"]
         if self.path.startswith("/nacos/v3/admin/ns/service/list?"):
-            self._send_json(200, {
-                "code": 0,
-                "data": {
-                    "pageItems": [{"name": "svc", "groupName": "DEFAULT_GROUP"}],
-                    "totalCount": 1,
-                },
-            })
+            if surface == "console":
+                self._send_json(500, {"message": "No static resource"})
+                return
+            if surface == "broken":
+                self._send_json(404, {"message": "not found"})
+                return
+            self._send_json(200, self._service_page())
+            return
+        if self.path.startswith("/nacos/v3/console/ns/service/list?"):
+            if surface == "broken":
+                self._send_json(404, {"message": "not found"})
+                return
+            self._send_json(200, self._service_page())
             return
         if self.path.startswith("/nacos/v3/admin/ns/instance/list?"):
+            if surface == "console":
+                self._send_json(500, {"message": "No static resource"})
+                return
             if self.server.state["fail_instances"]:
                 self._send_json(500, {"message": "instance query failed"})
                 return
-            instance = {
-                "instanceId": "svc-127.0.0.1-8080",
-                "serviceName": "svc",
-                "ip": "127.0.0.1",
-                "port": 8080,
-                "enabled": True,
-                "healthy": self.server.state["online"],
-                "weight": 1,
-                "clusterName": "ShenZhen",
-                "ephemeral": True,
-                "metadata": {},
-            }
-            data = [instance]
+            data = [self._instance()]
             if self.server.state["instance_shape"] == "page":
                 data = {"pageItems": data, "totalCount": 1}
             self._send_json(200, {"code": 0, "data": data})
+            return
+        if self.path.startswith("/nacos/v3/console/ns/instance/list?"):
+            if self.server.state["fail_instances"]:
+                self._send_json(500, {"message": "instance query failed"})
+                return
+            self._send_json(200, {
+                "code": 0,
+                "data": {"pageItems": [self._instance()], "totalCount": 1},
+            })
             return
         self._send_json(404, {"message": "not found"})
 
@@ -80,8 +116,10 @@ class NacosClientTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeNacosHandler)
-        cls.server.state = {"online": True, "instance_shape": "list", "fail_instances": False}
+        cls.server.state = {"online": True, "instance_shape": "list",
+                            "fail_instances": False, "api_surface": "admin"}
         cls.server.bad_paths = []
+        cls.server.put_paths = []
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -92,8 +130,10 @@ class NacosClientTests(unittest.TestCase):
         cls.thread.join(timeout=3)
 
     def setUp(self):
-        self.server.state.update(online=True, instance_shape="list", fail_instances=False)
+        self.server.state.update(online=True, instance_shape="list",
+                                 fail_instances=False, api_surface="admin")
         self.server.bad_paths.clear()
+        self.server.put_paths.clear()
         self.log_patch = patch("nacos_client._LOG_ENABLED", False)
         self.interval_patch = patch("nacos_client._REQUEST_INTERVAL", 0)
         self.log_patch.start()
@@ -148,6 +188,55 @@ class NacosClientTests(unittest.TestCase):
         rows = client.get_all_services_with_status()
         self.assertEqual(1, len(rows))
         self.assertEqual("127.0.0.1", rows[0]["ip"])
+
+    def test_console_surface_falls_back_for_service_and_instance_lists(self):
+        self.server.state["api_surface"] = "console"
+        client = self.make_client()
+        self.assertTrue(client.login())
+
+        rows = client.get_all_services_with_status()
+
+        self.assertEqual(1, len(rows))
+        self.assertEqual("127.0.0.1", rows[0]["ip"])
+        self.assertEqual("/console/ns", client.api_prefix)
+        self.assertTrue(any(
+            "/nacos/v3/console/ns/service/list?" in path
+            for path in self.server.bad_paths))
+        self.assertTrue(any(
+            "/nacos/v3/console/ns/instance/list?" in path
+            for path in self.server.bad_paths))
+
+        client.update_instance_status("svc", "127.0.0.1", 8080, enabled=False)
+        self.assertTrue(any(
+            "/nacos/v3/console/ns/instance" in path
+            for path in self.server.put_paths))
+
+    def test_connection_verifies_the_service_list(self):
+        client = self.make_client()
+
+        result = client.test_connection()
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(1, result["count"])
+
+    def test_connection_works_through_the_console_surface(self):
+        self.server.state["api_surface"] = "console"
+        client = self.make_client()
+
+        result = client.test_connection()
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(1, result["count"])
+        self.assertEqual("/console/ns", client.api_prefix)
+
+    def test_connection_fails_when_the_service_list_is_unavailable(self):
+        self.server.state["api_surface"] = "broken"
+        client = self.make_client()
+
+        result = client.test_connection()
+
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["message"])
 
     def test_all_instance_failures_are_not_silently_empty(self):
         self.server.state["fail_instances"] = True

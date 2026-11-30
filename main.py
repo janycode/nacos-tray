@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import theme as theme_mod
 import update_check
+import update_prompt
 import notifier as notifier_mod
 import daozai_sink
 from nacos_client import NacosClient
@@ -30,9 +31,11 @@ from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
 APP_VERSION = "v2.2.0"
+UPDATE_CHECK_START_DELAY_MS = 3000
 
 SOURCE_NACOS = "nacos"
 SOURCE_JENKINS = "jenkins"
+SOURCE_UPDATE = "update"
 SOURCE_LABELS = [(SOURCE_NACOS, "Nacos"), (SOURCE_JENKINS, "Jenkins")]
 
 try:
@@ -1253,7 +1256,7 @@ class SettingsDialog:
         return page
 
     def _build_update_section(self, parent):
-        """关于页更新区：始终可用的检查按钮 + 当前状态与最近检查结果"""
+        """关于页更新区：检查按钮、最近结果与立即更新/稍后/跳过操作"""
         import tkinter as tk
         from tkinter import ttk
         sp_xs, sp_sm = theme_mod.SPACING_SCALE[0], theme_mod.SPACING_SCALE[1]
@@ -1269,6 +1272,7 @@ class SettingsDialog:
         self._update_primary_var = tk.StringVar(value="")
         self._update_detail_var = tk.StringVar(value="")
         self._update_meta_var = tk.StringVar(value="")
+        self._update_status_var = tk.StringVar(value="")
         self._update_primary_label = ttk.Label(
             parent, textvariable=self._update_primary_var,
             font=theme_mod.font("body", True),
@@ -1281,6 +1285,20 @@ class SettingsDialog:
         ttk.Label(parent, textvariable=self._update_meta_var,
                   font=theme_mod.font("micro"),
                   foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
+        self._update_actions = ttk.Frame(parent)
+        self._update_actions.pack(anchor=tk.W, pady=(sp_xs, 0))
+        self._update_install_button = ttk.Button(
+            self._update_actions, text="立即更新", command=self._install_update)
+        self._update_defer_button = ttk.Button(
+            self._update_actions, text="稍后提醒", command=self._defer_update)
+        self._update_skip_button = ttk.Button(
+            self._update_actions, text="跳过此版本", command=self._skip_update)
+        self._update_status_label = ttk.Label(
+            parent, textvariable=self._update_status_var,
+            font=theme_mod.font("micro"),
+            foreground=COLORS["text_secondary"],
+            justify=tk.LEFT, wraplength=520)
+        self._update_status_label.pack(anchor=tk.W, pady=(2, 0))
         if not getattr(sys, "frozen", False):
             ttk.Label(parent, text="源码运行模式：仅检查并展示版本，不会下载或替换程序",
                       font=theme_mod.font("micro"),
@@ -1300,7 +1318,12 @@ class SettingsDialog:
             self._update_result = result
 
     def _check_update(self):
+        """手动检查不受 24 小时节奏限制，但与自动检查共用单任务保护"""
         if self._update_busy:
+            return
+        if self.app is not None and hasattr(self.app, "start_update_check"):
+            self.app.start_update_check(manual=True)
+            self._on_update_result(busy=True)
             return
         self._update_busy = True
         try:
@@ -1310,6 +1333,7 @@ class SettingsDialog:
         self._update_primary_var.set("正在检查更新…")
         self._update_detail_var.set("正在查询官方仓库的最新稳定版本。")
         self._update_meta_var.set("")
+        self._update_status_var.set("")
         try:
             self._update_primary_label.configure(foreground=COLORS["text_secondary"])
         except Exception:
@@ -1333,16 +1357,43 @@ class SettingsDialog:
 
         self._run_async(work, done)
 
+    def _on_update_result(self, busy=False):
+        """应用层完成检查后刷新本页；自动检查也会走到这里"""
+        self._update_busy = bool(busy)
+        try:
+            self._update_button.configure(state="disabled" if busy else "normal")
+        except Exception:
+            pass
+        if busy:
+            self._update_primary_var.set("正在检查更新…")
+            self._update_detail_var.set("正在查询官方仓库的最新稳定版本。")
+            self._update_meta_var.set("")
+            self._update_status_var.set("")
+            try:
+                self._update_primary_label.configure(
+                    foreground=COLORS["text_secondary"])
+            except Exception:
+                pass
+            return
+        self._render_update_section()
+
     def _render_update_section(self):
         """按最近一次检查结果刷新关于页状态区（不发起网络请求）"""
+        try:
+            self._update_status_label.configure(
+                foreground=COLORS["text_secondary"])
+        except Exception:
+            pass
         result = self._stored_update_result()
         if result is None:
             self._update_primary_var.set("尚未检查更新")
             self._update_detail_var.set(
                 "点击“检查更新”查询官方仓库的最新稳定版本。")
             self._update_meta_var.set("")
+            self._update_status_var.set("")
             self._update_primary_label.configure(
                 foreground=COLORS["text_primary"])
+            self._render_update_actions(None)
             return
 
         detail = []
@@ -1370,6 +1421,60 @@ class SettingsDialog:
         self._update_detail_var.set(chr(10).join(detail))
         self._update_meta_var.set("最近检查：" + result.checked_at)
         self._update_primary_label.configure(foreground=color)
+        self._render_update_actions(result)
+        self._update_status_var.set(self._update_decision_text(result))
+
+    def _render_update_actions(self, result):
+        if not hasattr(self, "_update_actions"):
+            return
+        sp_sm = theme_mod.SPACING_SCALE[1]
+        for button in (self._update_install_button,
+                       self._update_defer_button,
+                       self._update_skip_button):
+            button.pack_forget()
+        if result is None or not result.available:
+            return
+        self._update_install_button.pack(side=tk.LEFT)
+        self._update_defer_button.pack(side=tk.LEFT, padx=(sp_sm, 0))
+        self._update_skip_button.pack(side=tk.LEFT, padx=(sp_sm, 0))
+
+    def _update_decision_text(self, result):
+        if self.app is None or not hasattr(self.app, "update_prompt_decision"):
+            return ""
+        decision = self.app.update_prompt_decision(result)
+        if decision == update_prompt.PROMPT_SNOOZED:
+            return "已设置为稍后提醒，24 小时后会再次提示。"
+        if decision == update_prompt.PROMPT_SKIPPED:
+            return ("已跳过 " + (result.latest_version or "此版本")
+                    + "，出现更高版本时会再次提示。")
+        return ""
+
+    def _install_update(self):
+        result = self._stored_update_result()
+        if self.app is not None and hasattr(self.app, "start_update_install"):
+            status, message = self.app.start_update_install(result)
+        else:
+            status = update_prompt.INSTALL_NOT_WIRED
+            message = "更新执行器尚未接入：本版本只检查更新，不会下载或替换程序。"
+        self._update_status_var.set(message)
+        color = (COLORS["primary"] if status == update_prompt.INSTALL_STARTED
+                 else COLORS["warning"])
+        try:
+            self._update_status_label.configure(foreground=color)
+        except Exception:
+            pass
+
+    def _defer_update(self):
+        if self.app is not None and hasattr(self.app, "defer_update"):
+            self.app.defer_update(self._stored_update_result())
+        self._render_update_section()
+
+    def _skip_update(self):
+        result = self._stored_update_result()
+        if (self.app is not None and result is not None
+                and result.latest_version):
+            self.app.skip_update_version(result.latest_version)
+        self._render_update_section()
 
     def _password_row(self, parent, label, var):
         from tkinter import ttk
@@ -3345,6 +3450,11 @@ class TrayNotifyApp:
         self._last_pin_click = None
         self._poll_in_progress = False
         self.update_check_result = None
+        self._update_controller = update_prompt.UpdateController(
+            store=update_prompt.UpdateStateStore(config.UPDATE_STATE_FILE),
+            current_version=APP_VERSION)
+        self._update_check_job = None
+        self._update_remind_job = None
         self._dialogs = {}
         self._theme_job = None
         self._shortcut_sequences = []
@@ -3888,10 +3998,184 @@ class TrayNotifyApp:
         self._last_menu_fingerprint = fingerprint
         self.tray.set_menu_items(items)
 
-    def _notify(self, title, body, level="info", url="", source=""):
+    def _notify(self, title, body, level="info", url="", source="",
+                clickable=False, on_dismiss=None):
         if self._notifier:
-            self._notifier.notify(title, body, level=level, url=url, source=source)
+            self._notifier.notify_batch([{
+                "title": title,
+                "body": body,
+                "level": level,
+                "url": url,
+                "source": source,
+                "clickable": clickable,
+                "on_dismiss": on_dismiss,
+                "time": time.time(),
+            }])
         self._refresh_popup_data()
+
+    # ---------- 自动更新 ----------
+
+    def _schedule_next_update_check(self, delay_ms=None):
+        if not self.root or self._update_controller is None:
+            return
+        if self._update_check_job is not None:
+            try:
+                self.root.after_cancel(self._update_check_job)
+            except Exception:
+                pass
+            self._update_check_job = None
+        if delay_ms is None:
+            remaining = self._update_controller.seconds_until_auto_check()
+            delay_ms = max(int(remaining * 1000), 1000)
+        try:
+            self._update_check_job = self.root.after(
+                int(delay_ms), self._maybe_auto_update_check)
+        except Exception:
+            self._update_check_job = None
+
+    def _maybe_auto_update_check(self):
+        self._update_check_job = None
+        if (not self.running or self.root is None
+                or self._update_controller is None):
+            return
+        if not self._update_controller.auto_check_due():
+            self._schedule_next_update_check()
+            return
+        if not self.start_update_check(manual=False):
+            # 已有手动检查在跑，稍后重试，避免自动节奏丢失
+            self._schedule_next_update_check(60 * 1000)
+
+    def start_update_check(self, manual=False):
+        """手动与自动共用的异步检查入口，同一时刻最多一个任务"""
+        if self._update_controller is None:
+            return False
+        if not self._update_controller.begin_check():
+            return False
+        self._refresh_update_dialogs(busy=True)
+
+        def worker():
+            try:
+                result = update_check.check_for_update(APP_VERSION)
+            except Exception as exc:
+                result = update_check.error_result(APP_VERSION, str(exc))
+            try:
+                if self.root is not None:
+                    self.root.after(
+                        0, lambda: self._finish_update_check(result, manual))
+            except Exception:
+                self._update_controller.finish_check(result)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _finish_update_check(self, result, manual):
+        if self._update_controller is None:
+            return
+        outcome = self._update_controller.finish_check(result)
+        self.update_check_result = result
+        self._refresh_update_dialogs()
+        if outcome.should_prompt and not manual:
+            self._show_update_prompt(result)
+        if not manual:
+            self._schedule_next_update_check(
+                update_prompt.AUTO_CHECK_INTERVAL_SECONDS * 1000)
+
+    def _refresh_update_dialogs(self, busy=False):
+        entry = self._dialogs.get("settings")
+        if not entry:
+            return
+        dialog = entry.get("dialog")
+        window = entry.get("window")
+        if dialog is None or window is None:
+            return
+        try:
+            if window.winfo_exists():
+                dialog._on_update_result(busy=busy)
+        except Exception:
+            pass
+
+    def _show_update_prompt(self, result):
+        latest = result.latest_version or ""
+        lines = ["当前版本：" + result.current_version,
+                 "最新版本：" + latest]
+        if result.summary:
+            lines.append(result.summary)
+        lines.append("点击通知打开“关于”页，可立即更新、稍后提醒或跳过此版本。")
+        self._notify("发现新版本 " + latest, chr(10).join(lines), "info",
+                     source=SOURCE_UPDATE, clickable=True,
+                     on_dismiss=self._on_update_prompt_dismissed)
+
+    def _on_update_prompt_dismissed(self, event=None):
+        if self._update_controller is None:
+            return
+        self._update_controller.dismiss_prompt()
+        self._schedule_update_reminder()
+        self._refresh_update_dialogs()
+
+    def _schedule_update_reminder(self):
+        """稍后提醒到期时用缓存结果再提示一次，不额外发起网络请求"""
+        if self._update_remind_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_remind_job)
+            except Exception:
+                pass
+            self._update_remind_job = None
+        if not self.root or self._update_controller is None:
+            return
+        remaining = (self._update_controller.state.snooze_until
+                     - self._update_controller.now())
+        if remaining <= 0:
+            return
+        try:
+            self._update_remind_job = self.root.after(
+                int(remaining * 1000), self._remind_snoozed_update)
+        except Exception:
+            self._update_remind_job = None
+
+    def _remind_snoozed_update(self):
+        self._update_remind_job = None
+        result = self.update_check_result
+        if (not self.running or result is None
+                or self._update_controller is None):
+            return
+        # 自动检查马上要跑或正在跑时交给它提示，避免同一版本提示两次
+        if (self._update_controller.checking
+                or self._update_controller.auto_check_due()):
+            return
+        decision = self._update_controller.prompt_decision(result)
+        if decision == update_prompt.PROMPT_ALLOWED:
+            self._show_update_prompt(result)
+
+    def _open_update_about(self):
+        self._show_settings(page=SettingsDialog.PAGE_ABOUT)
+
+    def start_update_install(self, result=None):
+        """“立即更新”执行入口；后续票通过 set_installer 接入下载与替换"""
+        if self._update_controller is None:
+            return update_prompt.INSTALL_UNAVAILABLE, "更新控制器未初始化。"
+        return self._update_controller.request_install(result)
+
+    def defer_update(self, result=None):
+        if self._update_controller is not None:
+            self._update_controller.snooze()
+            self._schedule_update_reminder()
+        self._refresh_update_dialogs()
+
+    def skip_update_version(self, version):
+        if self._update_controller is not None:
+            self._update_controller.skip(version)
+        if self._update_remind_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_remind_job)
+            except Exception:
+                pass
+            self._update_remind_job = None
+        self._refresh_update_dialogs()
+
+    def update_prompt_decision(self, result):
+        if self._update_controller is None:
+            return update_prompt.PROMPT_NONE
+        return self._update_controller.prompt_decision(result)
 
     def _take_offline(self, service):
         if not self._ensure_login():
@@ -5165,6 +5449,9 @@ class TrayNotifyApp:
 
     def _on_notification_click(self, event):
         source = event.get("source")
+        if source == SOURCE_UPDATE:
+            self._open_update_about()
+            return
         url = event.get("url") or ""
         if url:
             webbrowser.open(url)
@@ -6284,6 +6571,7 @@ class TrayNotifyApp:
             self._notify("提示", "请在设置中启用并配置至少一个通知源（Nacos 或 Jenkins）",
                          "info")
         self.root.after(2000, self._manual_refresh)
+        self._schedule_next_update_check(UPDATE_CHECK_START_DELAY_MS)
         self._schedule_poll()
         self._ensure_theme_poll()
         print(APP_NAME + " started")
@@ -6294,6 +6582,18 @@ class TrayNotifyApp:
     def quit(self):
         print(APP_NAME + " exiting...")
         self.running = False
+        if self._update_check_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_check_job)
+            except Exception:
+                pass
+            self._update_check_job = None
+        if self._update_remind_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_remind_job)
+            except Exception:
+                pass
+            self._update_remind_job = None
         if self._jenkins_monitor:
             self._jenkins_monitor.stop()
             self._jenkins_monitor = None

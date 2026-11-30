@@ -16,6 +16,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 NOTES_FILE = CONFIG_DIR / "notes.json"
 DND_FILE = CONFIG_DIR / "dnd.json"
 JENKINS_STATE_FILE = CONFIG_DIR / "jenkins_state.json"
+UPDATE_STATE_FILE = CONFIG_DIR / "update_state.json"
 
 RUN_KEY = "TrayNotify"
 LEGACY_RUN_KEY = "NacosTray"

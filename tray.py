@@ -20,6 +20,7 @@ WM_COMMAND = 0x0111
 WM_RBUTTONUP = 0x0205
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
+NIN_BALLOONUSERCLICK = 0x0405
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 
@@ -150,6 +151,9 @@ class TrayIcon:
                 elif lparam == WM_LBUTTONDBLCLK:
                     if "double_click" in self.callbacks and self.tk_root:
                         self.tk_root.after(0, self.callbacks["double_click"])
+                elif lparam == NIN_BALLOONUSERCLICK:
+                    if "balloon_click" in self.callbacks and self.tk_root:
+                        self.tk_root.after(0, self.callbacks["balloon_click"])
             elif msg == WM_COMMAND:
                 cmd_id = wparam & 0xFFFF
                 if cmd_id in self.callbacks and self.tk_root:
@@ -183,9 +187,12 @@ class TrayIcon:
 
         self.hmenu = user32.CreatePopupMenu()
         _dc = self.callbacks.get("double_click")
+        _bc = self.callbacks.get("balloon_click")
         self.callbacks = {}
         if _dc:
             self.callbacks["double_click"] = _dc
+        if _bc:
+            self.callbacks["balloon_click"] = _bc
         self._next_id = 1000
 
         for item in self._menu_items:

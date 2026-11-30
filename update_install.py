@@ -165,15 +165,22 @@ try {
     if (-not (Test-Path -LiteralPath $NewExe)) {
         throw "新版文件不存在：" + $NewExe
     }
-    Copy-WithRetry -Source $NewExe -Destination $pending -Seconds $TimeoutSeconds
-    $moveDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ($true) {
-        try {
-            Move-Item -LiteralPath $pending -Destination $TargetExe -Force
-            break
-        } catch {
-            if ((Get-Date) -ge $moveDeadline) { throw }
-            Start-Sleep -Milliseconds 400
+    # 先删旧文件再放新文件，避免就地覆盖一个刚执行过的镜像；旧文件被占用
+    # 删不掉时退回「复制到 .pending 再覆盖」，保证更新仍然可行。
+    try {
+        Remove-Item -LiteralPath $TargetExe -Force -ErrorAction Stop
+        Copy-WithRetry -Source $NewExe -Destination $TargetExe -Seconds $TimeoutSeconds
+    } catch {
+        Copy-WithRetry -Source $NewExe -Destination $pending -Seconds $TimeoutSeconds
+        $moveDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ($true) {
+            try {
+                Move-Item -LiteralPath $pending -Destination $TargetExe -Force
+                break
+            } catch {
+                if ((Get-Date) -ge $moveDeadline) { throw }
+                Start-Sleep -Milliseconds 400
+            }
         }
     }
 } catch {
@@ -223,6 +230,11 @@ if (-not (Start-TargetApp)) {
     }
     Remove-AssistantFiles
     exit 1
+}
+
+# 新版已确认启动，旧包离场
+if ($hasBackup -and (Test-Path -LiteralPath $BackupExe)) {
+    Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
 }
 
 Remove-AssistantFiles

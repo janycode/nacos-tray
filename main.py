@@ -31,7 +31,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2.4"
+APP_VERSION = "v2.2.5"
 UPDATE_CHECK_START_DELAY_MS = 3000
 UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
@@ -232,6 +232,9 @@ JENKINS_CARD_FIELD_LABELS = [
     ("dnd", "免打扰标记"),
 ]
 CHANGELOG = [
+    ("v2.2.5", "TrayNotify_v2.2.5.exe", [
+        "热更新改为先删除旧 exe 再放入新 exe，避免覆盖刚执行过的镜像；旧备份只在新版主窗口确认出现后删除，更新成功后目录不再残留 .bak",
+    ]),
     ("v2.2.4", "TrayNotify_v2.2.4.exe", [
         "修复热更新可能把用户留在坏版本：助手改为等待应用主窗口出现，只弹 Error 模态框（杀软拦截 onefile 解压的表现）即判为启动失败，重试一次后自动回滚旧版并提示",
     ]),

@@ -406,7 +406,7 @@ class AssistantPowerShellTests(InstallTestCase):
             update_install.build_assistant_command(script, args),
             capture_output=True, text=True, timeout=120)
 
-    def test_assistant_replaces_executable_and_backs_up_old(self):
+    def test_assistant_replaces_executable_and_removes_backup_once_confirmed(self):
         config_dir = self.install_dir / ".tray-notify"
         config_dir.mkdir()
         preserved = {
@@ -425,7 +425,8 @@ class AssistantPowerShellTests(InstallTestCase):
         self.assertEqual(0, completed.returncode,
                          completed.stderr + completed.stdout)
         self.assertEqual(b"new version", self.target.read_bytes())
-        self.assertEqual(b"old version", backup.read_bytes())
+        # 新版已确认启动，旧包按约定离场
+        self.assertFalse(backup.exists())
         self.assertFalse(Path(str(self.target) + ".pending").exists())
         self.assertFalse(self.download_dir.exists())
         self.assertFalse(self.error_file.exists())
@@ -521,6 +522,7 @@ class AssistantPowerShellTests(InstallTestCase):
 
         self.assertNotEqual(0, completed.returncode)
         self.assertEqual(b"old version", self.target.read_bytes())
+        # 回滚路径不动备份，它此时是旧版唯一的副本
         self.assertEqual(b"old version",
                          Path(str(self.target) + ".bak").read_bytes())
         self.assertFalse(Path(str(self.target) + ".pending").exists())

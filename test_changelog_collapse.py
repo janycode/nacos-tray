@@ -16,7 +16,7 @@ class ChangelogDefaultOpenTests(unittest.TestCase):
         self.assertEqual(set(), changelog_default_open([]))
 
     def test_default_open_is_the_newest_entry(self):
-        self.assertEqual("v2.2.4", CHANGELOG[0][0])
+        self.assertEqual("v2.2.5", CHANGELOG[0][0])
 
 
 class ChangelogToggleTests(unittest.TestCase):

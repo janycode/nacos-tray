@@ -211,7 +211,7 @@ if ($CleanupDir -and (Test-Path -LiteralPath $CleanupDir)) {
 }
 
 if (-not (Start-TargetApp)) {
-    $failure = "新版启动后立即退出，重试 " + $LaunchMaxAttempts + " 次仍失败。"
+    $failure = "新版启动后主窗口未出现，重试 " + $LaunchMaxAttempts + " 次仍未启动。"
     if ($hasBackup -and (Test-Path -LiteralPath $BackupExe)) {
         try {
             Copy-WithRetry -Source $BackupExe -Destination $TargetExe -Seconds 10

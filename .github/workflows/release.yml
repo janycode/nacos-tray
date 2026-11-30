@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: windows-latest
@@ -28,7 +32,7 @@ jobs:
         run: python .github/scripts/release_contract.py check --tag "${{ github.ref_name }}"
 
       - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller
+        run: python -m pip install --upgrade pip "pyinstaller==6.21.0"
 
       - name: Build executable
         shell: pwsh
@@ -67,6 +71,21 @@ jobs:
           $sums = "dist/SHA256SUMS.txt"
           if (!(Test-Path $exe)) { throw "missing required asset: $exe" }
           if (!(Test-Path $sums)) { throw "missing required asset: $sums" }
-          gh release create $tag --title $tag --notes-file release-notes.md --draft
-          gh release upload $tag $exe $sums
+
+          # 重跑失败的发布时复用已存在的草稿，避免 gh release create 因
+          # release already exists 而再次失败。
+          $isDraft = gh release view $tag --json isDraft --jq ".isDraft" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($isDraft -ne "true") {
+              throw "release $tag already exists and is not a draft; refusing to overwrite"
+            }
+            gh release upload $tag $exe $sums --clobber
+            if ($LASTEXITCODE -ne 0) { throw "failed to upload release assets" }
+          } else {
+            gh release create $tag --title $tag --notes-file release-notes.md --draft
+            if ($LASTEXITCODE -ne 0) { throw "failed to create draft release" }
+            gh release upload $tag $exe $sums
+            if ($LASTEXITCODE -ne 0) { throw "failed to upload release assets" }
+          }
           gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "failed to publish release" }

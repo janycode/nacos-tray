@@ -31,7 +31,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2.5"
+APP_VERSION = "v2.2.6"
 UPDATE_CHECK_START_DELAY_MS = 3000
 UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
@@ -232,6 +232,10 @@ JENKINS_CARD_FIELD_LABELS = [
     ("dnd", "免打扰标记"),
 ]
 CHANGELOG = [
+    ("v2.2.6", "TrayNotify_v2.2.6.exe", [
+        "更新助手增加诊断日志（.tray-notify/update-assistant.log），逐次记录替换与启动过程，便于定位启动失败",
+        "替换前等待 PyInstaller 引导进程也退出，避免旧解压目录的清理与新版启动竞争",
+    ]),
     ("v2.2.5", "TrayNotify_v2.2.5.exe", [
         "热更新改为先删除旧 exe 再放入新 exe，避免覆盖刚执行过的镜像；旧备份只在新版主窗口确认出现后删除，更新成功后目录不再残留 .bak",
     ]),
@@ -4558,11 +4562,15 @@ class TrayNotifyApp:
             state = self._install_manager.snapshot()
             if state.active:
                 raise RuntimeError("已有更新正在下载或等待重启。")
+        # 打包后 os.getppid() 指向 PyInstaller 引导进程；等它退出才说明旧的
+        # _MEI 解压目录已清理完毕。源码模式没有这个进程，传 0 跳过。
+        parent_pid = os.getppid() if getattr(sys, "frozen", False) else 0
         manager = update_install.UpdateInstallManager(
             result,
             current_exe=update_install.current_executable(),
             error_file=str(config.UPDATE_ERROR_FILE),
-            process_id=os.getpid())
+            process_id=os.getpid(),
+            parent_process_id=parent_pid)
         ok, message = manager.start()
         if not ok:
             self.update_install_state = manager.snapshot()

@@ -56,6 +56,7 @@ _ASSISTANT_SCRIPT = r"""param(
     [Parameter(Mandatory = $true)][string]$ErrorFile,
     [string]$CleanupDir = "",
     [int]$TimeoutSeconds = 90,
+    [int]$ParentProcessId = 0,
     [int]$PreLaunchDelaySeconds = 3,
     [int]$LaunchWindowSeconds = 15,
     [int]$LaunchMaxAttempts = 2,
@@ -85,13 +86,49 @@ function Write-UpdateError {
 
 # 启动一次并等待主窗口出现。PyInstaller 引导失败会弹模态错误框（标题为 Error）、
 # 进程不会退出，所以「进程是否退出」判断不出来，必须看应用自己的主窗口。
+# ---------- 诊断日志 ----------
+# 每次更新都留一行记录，失败时用来定位（默认在 .tray-notify/update-assistant.log）。
+$script:AssistantLog = Join-Path ([System.IO.Path]::GetDirectoryName($ErrorFile)) "update-assistant.log"
+
+function Write-AssistantLog {
+    param([string]$Message)
+    try {
+        $folder = [System.IO.Path]::GetDirectoryName($ErrorFile)
+        if ($folder) {
+            [System.IO.Directory]::CreateDirectory($folder) | Out-Null
+        }
+        $self = [System.Diagnostics.Process]::GetCurrentProcess()
+        $parent = (Get-CimInstance Win32_Process -Filter ("ProcessId=" + $self.Id) -ErrorAction SilentlyContinue).ParentProcessId
+        $line = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") + " [assistantPid=" + $self.Id + " parentPid=" + $parent + "] " + $Message
+        Add-Content -LiteralPath $script:AssistantLog -Value $line -Encoding UTF8
+    } catch {
+    }
+}
+
+function Get-MeiState {
+    $result = @()
+    try {
+        $dirs = @(Get-ChildItem -Path $env:TEMP -Directory -Filter "_MEI*" -ErrorAction SilentlyContinue)
+        foreach ($d in $dirs) {
+            $count = @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue).Count
+            $dll = Test-Path -LiteralPath (Join-Path $d.FullName "python312.dll")
+            $result += ($d.Name + "(files=" + $count + ",pydll=" + $dll + ")")
+        }
+    } catch {
+    }
+    if ($result.Count -eq 0) { return "<none>" }
+    return ($result -join " ")
+}
+
 function Start-TargetAppOnce {
     try {
         $folder = [System.IO.Path]::GetDirectoryName($TargetExe)
         $process = Start-Process -FilePath $TargetExe -WorkingDirectory $folder -PassThru
     } catch {
+        Write-AssistantLog ("launch threw: " + $_.Exception.Message)
         return $false
     }
+    Write-AssistantLog ("launched pid=" + $process.Id + " mei=" + (Get-MeiState))
     $deadline = (Get-Date).AddSeconds($LaunchWindowSeconds)
     while ((Get-Date) -lt $deadline) {
         if ($process.HasExited) { return $false }
@@ -111,11 +148,15 @@ function Start-TargetApp {
         Start-Sleep -Seconds $PreLaunchDelaySeconds
     }
     for ($attempt = 1; $attempt -le $LaunchMaxAttempts; $attempt++) {
-        if (Start-TargetAppOnce) { return $true }
+        if (Start-TargetAppOnce) {
+            Write-AssistantLog ("launch ok attempt=" + $attempt + " mei=" + (Get-MeiState))
+            return $true
+        }
         if ($attempt -lt $LaunchMaxAttempts) {
             Start-Sleep -Seconds ([Math]::Min($LaunchWindowSeconds, 3))
         }
     }
+    Write-AssistantLog ("launch failed mei=" + (Get-MeiState))
     return $false
 }
 
@@ -141,16 +182,25 @@ function Remove-AssistantFiles {
     }
 }
 
+Write-AssistantLog ("start target=" + $TargetExe + " new=" + $NewExe + " mei=" + (Get-MeiState))
+
 # 等待应用退出。PyInstaller onefile 的引导父进程可能比子进程晚退出，
 # 因此退出之后仍对文件锁做重试，绝不只等一次 PID 就立即替换。
-if ($ProcessId -gt 0) {
+# ParentProcessId 是打包后应用自己的引导进程，等它退出才说明旧的 _MEI 解压目录
+# 已经清理完毕，避免与新版启动形成竞争。
+$waitIds = @($ProcessId)
+if ($ParentProcessId -gt 0 -and $ParentProcessId -ne $ProcessId) {
+    $waitIds += $ParentProcessId
+}
+foreach ($waitId in $waitIds) {
     $waitDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $waitDeadline) {
-        $running = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        $running = Get-Process -Id $waitId -ErrorAction SilentlyContinue
         if ($null -eq $running) { break }
         Start-Sleep -Milliseconds 200
     }
 }
+Write-AssistantLog ("old process gone ids=" + ($waitIds -join ",") + " mei=" + (Get-MeiState))
 
 $pending = $TargetExe + ".pending"
 $hasBackup = $false
@@ -223,6 +273,7 @@ if (-not (Start-TargetApp)) {
         $failure += " 没有可用的旧版备份，未做恢复。"
     }
     Write-UpdateError -Message $failure -Reason "launch-failed"
+    Write-AssistantLog ("rollback: " + $failure)
     try {
         $folder = [System.IO.Path]::GetDirectoryName($TargetExe)
         Start-Process -FilePath $TargetExe -WorkingDirectory $folder | Out-Null
@@ -343,6 +394,7 @@ def write_assistant_script(directory=None):
 def build_assistant_arguments(process_id, target_exe, new_exe, backup_exe,
                               error_file, cleanup_dir="",
                               timeout_seconds=ASSISTANT_TIMEOUT_SECONDS,
+                              parent_process_id=0,
                               pre_launch_delay_seconds=PRE_LAUNCH_DELAY_SECONDS,
                               launch_window_seconds=LAUNCH_WINDOW_SECONDS,
                               launch_max_attempts=LAUNCH_MAX_ATTEMPTS,
@@ -355,6 +407,7 @@ def build_assistant_arguments(process_id, target_exe, new_exe, backup_exe,
         "-BackupExe", os.path.abspath(str(backup_exe)),
         "-ErrorFile", os.path.abspath(str(error_file)),
         "-TimeoutSeconds", str(int(timeout_seconds)),
+        "-ParentProcessId", str(int(parent_process_id or 0)),
         "-PreLaunchDelaySeconds", str(int(pre_launch_delay_seconds)),
         "-LaunchWindowSeconds", str(int(launch_window_seconds)),
         "-LaunchMaxAttempts", str(int(launch_max_attempts)),
@@ -440,7 +493,7 @@ class UpdateInstallManager(object):
                  download_directory=None, download_factory=None,
                  launcher=None, process_id=None, clock=None,
                  countdown_seconds=COUNTDOWN_SECONDS, frozen=None,
-                 assistant_directory=None):
+                 assistant_directory=None, parent_process_id=0):
         self.result = result
         self.current_exe = os.path.abspath(str(current_exe)) if current_exe else ""
         self.error_file = str(error_file)
@@ -448,6 +501,7 @@ class UpdateInstallManager(object):
         self._download_factory = download_factory
         self._launcher = launcher or launch_assistant
         self._process_id = os.getpid() if process_id is None else int(process_id)
+        self._parent_process_id = int(parent_process_id or 0)
         self._clock = clock or time.monotonic
         self._countdown_seconds = float(countdown_seconds)
         self._assistant_directory = assistant_directory
@@ -597,7 +651,8 @@ class UpdateInstallManager(object):
                 backup_path_for(self.current_exe),
                 self.error_file,
                 cleanup_dir=self._downloaded.directory,
-                timeout_seconds=ASSISTANT_TIMEOUT_SECONDS)
+                timeout_seconds=ASSISTANT_TIMEOUT_SECONDS,
+                parent_process_id=self._parent_process_id)
             command = build_assistant_command(script, arguments)
             self._launcher(command)
         except Exception as exc:

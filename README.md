@@ -14,7 +14,7 @@ Windows 系统托盘通知工具，把多个外部系统的状态变化汇总成
 - **服务监控**：定时轮询 Nacos，展示服务、实例、端口、在线状态与最近上线时间。
 - **Jenkins 构建通知**：递归展开文件夹与多分支，支持包含/排除过滤；通知构建开始、成功与失败，并展示起止时间、用时、分支与新提交。
 - **四种气泡样式**：默认通知（Windows 系统）、卡片浮窗、强调渐变、极简横幅；自绘样式跟随当前主题与配色预设，并带朝下尖角指向托盘图标。
-- **表格 / 卡片双视图**：Nacos 与 Jenkins 均支持表格与卡片，共用同一视图设置；Jenkins 卡片按文件夹分组。
+- **表格 / 卡片双视图**：Nacos 与 Jenkins 均支持表格与卡片，共用同一视图设置；Jenkins 卡片一个 Job 一张，顺序与托盘弹窗一致。
 - **置顶服务**：钉住日常关注的服务，表格、卡片和托盘弹窗统一置顶排序。
 - **悬浮详情**：表格的信息列或卡片的信息图标上悬停，查看实例权重、集群、临时/持久、元数据等完整信息。
 - **上下线管理**：右键菜单、双击表格行或点击卡片实例执行上线/下线，操作前确认。
@@ -23,7 +23,7 @@ Windows 系统托盘通知工具，把多个外部系统的状态变化汇总成
 - **统一设置面板**：侧边栏按通知源分组（Nacos、Jenkins 各自的连接 / 行为 / 备注）与通用分组（常规、外观、快捷键、关于）。
 - **可配置快捷键**：刷新、切换视图、打开设置均可自定义。
 - **托盘双栏弹窗**：右键托盘图标，左栏查看 Nacos 服务、右栏查看 Jenkins 构建，点击 Jenkins 行打开构建页。
-- **自动更新**：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启；替换失败自动恢复旧版。
+- **自动更新**：启动与每日检查官方 Release 列表中语义版本最高的正式版本，确认后下载并校验 SHA256，5 秒倒计时后替换重启；替换失败自动恢复旧版。
 
 ## 适用版本
 
@@ -101,7 +101,7 @@ pythonw main.py
 | 之后每 24 小时 | 以上次成功检查的时间为基准继续检查 |
 | 设置 → 关于 → 检查更新 | 手动立即检查，不受 24 小时限制 |
 
-- 只查询官方仓库 `janycode/nacos-tray` 的最新稳定 Release；草稿、预发布、版本号无法解析、缺少必需资产的发布都不会被当作可用更新。
+- 只从官方仓库 `janycode/nacos-tray` 的 Release 列表中取语义版本最高的正式版本；草稿、预发布、版本号无法解析、缺少必需资产的发布都不会被当作可用更新，补发旧版本也不会遮蔽更高版本。
 - 检查走 HTTPS，并沿用 Windows 系统代理设置。
 - 检查失败不写入「上次成功检查」时间，不弹错误、不阻塞其他功能，应用照常运行。
 - 手动检查的结果只显示在「关于」页，不再额外弹通知；自动检查发现新版本时才弹提示。
@@ -209,10 +209,12 @@ exe 没有做代码签名，第一次运行（以及每次更新后首次运行�
 
 **Jenkins 卡片**
 
-- 一张卡片对应一个文件夹分组（顶层 Job 归入「未分组」），卡内列出各 Job 的最新构建。
-- 卡头右侧显示 `N 个任务 · M 失败`，失败数用失败色。
-- 点击 Job 行打开构建页；右键菜单与表格一致（打开构建、最近提交历史、免打扰、管理备注、刷新）。
-- 卡片字段可配置：构建号、分支、开始时间、结束时间、用时、备注名、免打扰标记。
+- 一个构建任务一张卡片，不再按文件夹分组，也不保留分组标题。
+- 卡片顺序与托盘右键弹窗一致：按最近构建时间倒序，从未构建的排最后。
+- 卡片含状态点与任务名标题，父路径作为小字副标题；顶层 Job 不显示副标题。
+- 标题下方两行明细为 `#构建号 · 分支` 与 `开始 · 结束 · 用时`，某行为空时整行隐藏，列宽不足时隐藏第二行。
+- 点击卡片打开该任务的最新构建页；右键菜单与表格一致（打开构建、最近提交历史、免打扰、管理备注、刷新）。
+- 卡片字段可配置：构建号、分支、开始时间、结束时间、用时、备注名、免打扰标记。「备注名」开启时标题显示备注名，关闭时显示任务名最后一段。
 
 ### 设置面板
 
@@ -229,7 +231,7 @@ exe 没有做代码签名，第一次运行（以及每次更新后首次运行�
 | 常规 | 开机自动启动 |
 | 外观 | 主题模式、配色预设、自定义颜色、气泡样式、视图模式、卡片样式、表格样式 |
 | 快捷键 | 刷新、切换表格/卡片、打开设置；支持捕获、清空、冲突提示和恢复默认 |
-| 关于 | 版本、运行方式、通知源、作者、邮箱、检查更新与更新记录 |
+| 关于 | 版本、运行方式、通知源、作者、邮箱、检查更新与更新记录（首条默认展开，点击头部整行折叠 / 展开，条目独立且状态不持久化） |
 
 **外观设置**
 
@@ -269,24 +271,26 @@ exe 没有做代码签名，第一次运行（以及每次更新后首次运行�
 
 ## 构建
 
+本地打包仅供自测，用 PyInstaller CLI 即可：
+
 ```bash
 python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --clean TrayNotify_v2.0.spec
-```
-
-产物位于 `dist/TrayNotify_v2.0.exe`。
-
-不使用 spec 时也可以直接构建：
-
-```bash
 pyinstaller --noconfirm --clean --onefile --windowed --name TrayNotify_v2.0 --icon nacos.ico --add-data "nacos.ico;." main.py
 ```
 
-本地打包产物名与版本无关，仅供自测；正式发布由下面的工作流按标签生成 `TrayNotify_<tag>.exe`。
+产物位于 `dist/TrayNotify_v2.0.exe`。本地打包的产物名与当前版本无关，可随意命名。仓库根目录的 `*.spec` 是历史遗留配置，名称同样与版本无关，正式发布不使用它们。
+
+正式发布只由 `.github/workflows/release.yml` 按标签产出 `TrayNotify_<tag>.exe` 与 `SHA256SUMS.txt`，见 [自动发布](#自动发布)。
 
 ## 自动发布
 
-仓库已配置标签触发的 Release 工作流：`.github/workflows/release.yml`。
+仓库已配置 Release 工作流：`.github/workflows/release.yml`。它在三种情况触发：
+
+| 触发方式 | 行为 |
+|---|---|
+| 推送 `v*` 标签 | 完整构建、校验、冒烟测试并发布 Release |
+| `pull_request` | 只跑单元测试与版本契约检查，不构建、不发布 |
+| `workflow_dispatch` | 手动触发；填入 `tag` 可对已推送的标签重跑整个发布流程，留空则只跑检查 |
 
 ### 版本与资产契约
 
@@ -294,7 +298,7 @@ pyinstaller --noconfirm --clean --onefile --windowed --name TrayNotify_v2.0 --ic
 - Release 必须同时包含两个资产，缺一不可：
   - `TrayNotify_<tag>.exe`，例如 `TrayNotify_v2.2.0.exe`
   - `SHA256SUMS.txt`，至少包含该 exe 一行 SHA256
-- 客户端只从 `janycode/nacos-tray` 的 latest 正式 Release 更新；草稿、预发布、版本号无法解析、缺少任一资产或下载地址不是 HTTPS 的发布都不会被安装。
+- 客户端从 `janycode/nacos-tray` 的官方 Release 列表中取语义版本最高的正式版本；草稿、预发布、版本号无法解析、缺少任一资产或下载地址不是 HTTPS 的发布都不会被安装，补发旧版本也不会遮蔽更高版本。
 
 ### 发布步骤
 
@@ -307,14 +311,17 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
+已推送的标签如需重新发布（例如首次运行失败或资产有问题），在 GitHub Actions 页面用 `workflow_dispatch` 选择该工作流并填入 `tag` 即可重跑。
+
 ### 发布门禁
 
 工作流按顺序执行，任何一步失败都不会发布：
 
 1. `python -m unittest -v`：单元测试必须全部通过。
-2. `python .github/scripts/release_contract.py check --tag <tag>`：标签必须是规范的 `vMAJOR.MINOR.PATCH`，且 **标签 = `APP_VERSION` = `CHANGELOG` 首项版本 = 资产名 `TrayNotify_<tag>.exe`**。
+2. 版本契约：标签发布跑 `python .github/scripts/release_contract.py check --tag <tag>`，校验标签是规范的 `vMAJOR.MINOR.PATCH` 且 **标签 = `APP_VERSION` = `CHANGELOG` 首项版本 = 资产名 `TrayNotify_<tag>.exe`**；PR 与 `workflow_dispatch` 留空标签时跑 `release_contract.py check-version`，校验 `APP_VERSION` 与 `CHANGELOG` 首项一致。
 3. 在 Windows runner 上构建单文件 exe，生成 `SHA256SUMS.txt` 并立即复核（`release_contract.py verify`）。
-4. 先以草稿创建 Release，两个资产都上传成功后才发布为正式版并标记 latest。
+4. 冒烟测试：启动刚构建的 exe，确认它能持续存活 10 秒而不提前退出。
+5. 先以草稿创建 Release，两个资产都上传成功后才发布为正式版并标记 latest。
 
 更新说明从 `CHANGELOG` 首项提取，因此 `CHANGELOG` 第一项必须对应当前 `APP_VERSION`，并在第二列写出 exe 资产名。
 
@@ -346,13 +353,13 @@ certutil -hashfile TrayNotify_vX.Y.Z.exe SHA256
 | `jenkins_client.py` | Jenkins REST 客户端，递归 Job 发现、构建信息与提交筛选 |
 | `jenkins_monitor.py` | Jenkins 独立轮询线程、基线、事件与降级 |
 | `notifier.py` | 通知中心与三种自绘气泡，跟随主题语义色，尖角指向托盘图标 |
-| `update_check.py` | 查询官方最新稳定 Release，解析版本与资产契约，产出检查结果 |
+| `update_check.py` | 查询官方 Release 列表并按语义版本取最高正式版本，解析资产契约，产出检查结果 |
 | `update_prompt.py` | 24 小时检查节奏、稍后 / 跳过抑制与安装入口 |
 | `update_download.py` | 后台下载 exe 与 SHA256SUMS，流式校验失败即丢弃临时文件 |
 | `update_install.py` | 安装门禁、5 秒倒计时、临时更新助手备份替换与回滚 |
 | `tray.py` / `tray_v2.py` | Win32 系统托盘实现（v2 含图标矩形查询） |
-| `TrayNotify_v2.0.spec` | 当前版本 PyInstaller 打包配置 |
-| `.github/workflows/release.yml` | 标签触发的自动构建与发布 |
+| `*.spec` | 历史遗留 PyInstaller 配置，名称与当前版本无关，正式发布不使用 |
+| `.github/workflows/release.yml` | 标签 / PR / 手动触发的构建与发布 |
 | `.github/scripts/release_contract.py` | 版本一致性门禁与 SHA256SUMS 生成/复核 |
 | `.github/scripts/release_notes.py` | 从 `CHANGELOG` 首项生成 Release 说明 |
 | `docs/adr/` | 架构决策记录 |

@@ -44,10 +44,14 @@ class FakeClock:
 class FakeRoot:
     """记录 after 排程；error 用于模拟主窗口已销毁。"""
 
-    def __init__(self, error=None):
+    def __init__(self, error=None, state="withdrawn"):
         self.error = error
+        self.state_value = state
         self.jobs = []
         self.cancelled = []
+
+    def state(self):
+        return self.state_value
 
     def after(self, delay, callback):
         if self.error is not None:
@@ -81,6 +85,9 @@ class RuntimeHelpers(object):
         app.root = root
         app.running = True
         app.update_check_result = result
+        app._last_update_prompt_version = ""
+        app._last_update_prompt_at = 0.0
+        app._update_dialog = None
         app._refresh_update_dialogs = lambda busy=False: None
         prompts = []
         checks = []
@@ -169,19 +176,16 @@ class RuntimeTestCase(RuntimeHelpers, unittest.TestCase):
         self.assertEqual([], prompts)
 
     def test_same_version_is_prompted_only_once_within_seconds(self):
-        app, _, _ = self.app(
+        app, prompts, _ = self.app(
             self.controller(), FakeRoot(), result=available_result())
         app._last_update_prompt_version = ""
         app._last_update_prompt_at = 0.0
-        titles = []
-        app._notify = lambda title, body, level="info", **kwargs: (
-            titles.append(title))
         result = available_result()
 
-        TrayNotifyApp._show_update_prompt(app, result)
-        TrayNotifyApp._show_update_prompt(app, result)
+        TrayNotifyApp._prompt_update(app, result)
+        TrayNotifyApp._prompt_update(app, result)
 
-        self.assertEqual(1, len(titles))
+        self.assertEqual([result], prompts)
 
     def test_reminder_defers_to_an_auto_check_that_is_already_due(self):
         controller = self.controller()

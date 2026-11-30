@@ -57,7 +57,7 @@ pyinstaller --onefile --console --name TrayNotify_v2.0 --add-data "nacos.ico;." 
 - **配置分区**: `config.json` 内 `nacos` / `jenkins` / `notify` 子对象；备注与免打扰按 `nacos` / `jenkins` 命名空间存储。
 - **视图模式**: `view_mode` 为 Nacos 与 Jenkins 共用；两者各自实现表格/卡片渲染（Jenkins 卡片一个 Job 一张，顺序同托盘弹窗，配置键 `jenkins_card_fields`）。
 - **`data/` 目录**: 旧版遗留；当前配置位于 `.tray-notify`。
-- **更新接入点**: 启动时 `_start_update_timers()` 同时恢复自动检查（3 秒后按 `last_success_at` 排程，到期才走 `start_update_check(manual=False)`）与稍后提醒（按持久化的 `snooze_until` 排程）；提醒到期若没有可用缓存结果会补查一次，不受 24 小时限制。手动检查在「关于」页，两者共用 `begin_check()`，同一时刻最多一个任务。失败不推进基准时间，后台线程无法回主线程时只调 `abort_check()`。
+- **更新接入点**: 启动时 `_start_update_timers()` 同时恢复自动检查（3 秒后按 `last_success_at` 排程，到期才走 `start_update_check(manual=False)`）与稍后提醒（按持久化的 `snooze_until` 排程）；提醒到期若没有可用缓存结果会补查一次，不受 24 小时限制。手动检查在「关于」页，两者共用 `begin_check()`，同一时刻最多一个任务。失败不推进基准时间，后台线程无法回主线程时只调 `abort_check()`。主窗口显示时走 `_prompt_update_on_show()`：有可用缓存结果就提示，完全没有缓存才异步补查一次（不受 24 小时节奏限制）；`_prompt_update()` 统一决定形态——主窗口可见时用 `UpdateDialog` 弹窗，隐藏时走通知气泡，同一版本短时间内只提示一次。
 - **更新状态文件**: `.tray-notify/update_state.json`（`last_success_at` / `snooze_until` / `skipped_version`）；`.tray-notify/update-error.json` 由助手写入、旧版启动时 `_report_failed_update()` 读取并删除，只提示一次。
 - **临时助手生命周期**: 倒计时到期写脚本到 `%TEMP%\TrayNotifyAssistant-*`，用 PowerShell 参数列表（隐藏窗口、无 shell）启动；等待主进程退出 → 备份 `<当前exe>.bak` → 复制到 `.pending` 再覆盖 → 启动新版 → 自删脚本与临时目录。失败则回滚备份、写错误文件、重启旧版后自删，不常驻。
 - **源码模式**: `sys.frozen` 为假时 `current_executable()` 返回空串，`install_block_reason()` 直接拒绝，只允许检查版本。

@@ -31,7 +31,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2.1"
+APP_VERSION = "v2.2.2"
 UPDATE_CHECK_START_DELAY_MS = 3000
 UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
@@ -232,6 +232,10 @@ JENKINS_CARD_FIELD_LABELS = [
     ("dnd", "免打扰标记"),
 ]
 CHANGELOG = [
+    ("v2.2.2", "TrayNotify_v2.2.2.exe", [
+        "主界面打开时弹窗提示新版本：主窗口可见时以弹窗展示当前版本、最新版本与说明，主窗口隐藏时仍用通知气泡",
+        "主窗口打开时若没有缓存结果会自动补查一次，不再受 24 小时自动检查节奏影响",
+    ]),
     ("v2.2.1", "TrayNotify_v2.2.1.exe", [
         "新增自动更新：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启，失败自动回滚",
         "新增发布门禁：标签、程序版本与更新记录必须一致，Release 必须附带版本化 exe 与 SHA256SUMS.txt",
@@ -2827,6 +2831,148 @@ class CommitHistoryPanel:
             self.window = None
 
 
+class UpdateDialog:
+    """主窗口可见时的更新提示弹窗，内容与「关于」更新区一致。
+
+    单例复用：重复提示时原地刷新，不叠加窗口。
+    """
+
+    WIDTH = 470
+
+    def __init__(self, parent, app):
+        import tkinter as tk
+        sp_xs, sp_sm, sp_md, sp_lg = theme_mod.SPACING_SCALE
+        self.parent = parent
+        self.app = app
+        self.result = None
+        self._sp_sm = sp_sm
+        self._status_var = tk.StringVar(value="")
+        self.window = tk.Toplevel(parent)
+        self.window.title("软件更新")
+        self.window.resizable(False, False)
+        self.window.minsize(self.WIDTH, 0)
+        self.window.transient(parent)
+        self.window.configure(bg=COLORS["bg_card"])
+        _set_icon(self.window)
+        card = tk.Frame(self.window, bg=COLORS["bg_card"], padx=sp_lg, pady=sp_lg)
+        card.pack(fill=tk.BOTH, expand=True)
+        self._title_label = tk.Label(
+            card, text="", bg=COLORS["bg_card"], fg=COLORS["text_primary"],
+            font=theme_mod.font("title", True), anchor=tk.W, justify=tk.LEFT)
+        self._title_label.pack(fill=tk.X)
+        self._version_label = tk.Label(
+            card, text="", bg=COLORS["bg_card"], fg=COLORS["text_secondary"],
+            font=theme_mod.font("secondary"), anchor=tk.W, justify=tk.LEFT)
+        self._version_label.pack(fill=tk.X, pady=(sp_sm, 0))
+        self._summary_label = tk.Label(
+            card, text="", bg=COLORS["bg_card"], fg=COLORS["text_secondary"],
+            font=theme_mod.font("secondary"), anchor=tk.W, justify=tk.LEFT,
+            wraplength=self.WIDTH - sp_lg * 2)
+        self._status_label = tk.Label(
+            card, textvariable=self._status_var, bg=COLORS["bg_card"],
+            fg=COLORS["warning"], font=theme_mod.font("micro"),
+            anchor=tk.W, justify=tk.LEFT, wraplength=self.WIDTH - sp_lg * 2)
+        self._status_label.pack(fill=tk.X, pady=(sp_sm, 0))
+        actions = tk.Frame(card, bg=COLORS["bg_card"])
+        actions.pack(fill=tk.X, pady=(sp_lg, 0))
+        skip = self._button(actions, "跳过此版本", False)
+        skip.pack(side=tk.RIGHT, padx=(sp_sm, 0))
+        skip.configure(command=self._skip)
+        defer = self._button(actions, "稍后提醒", False)
+        defer.pack(side=tk.RIGHT, padx=(sp_sm, 0))
+        defer.configure(command=self._defer)
+        install = self._button(actions, "立即更新", True)
+        install.pack(side=tk.RIGHT)
+        install.configure(command=self._install)
+        self.window.protocol("WM_DELETE_WINDOW", self._defer)
+        self.window.bind("<Escape>", lambda e: self._defer())
+        app._register_dialog("update", self.window)
+
+    def _button(self, parent, text, primary):
+        import tkinter as tk
+        background = COLORS["primary"] if primary else COLORS["bg_main"]
+        foreground = (theme_mod.ensure_contrast("#FFFFFF", COLORS["primary"], 4.5)
+                      if primary else COLORS["text_primary"])
+        return tk.Button(parent, text=text, bg=background, fg=foreground,
+                         activebackground=(COLORS["primary"] if primary
+                                           else COLORS["bg_hover"]),
+                         activeforeground=foreground,
+                         relief=tk.FLAT, bd=0, highlightthickness=0,
+                         cursor="hand2", font=theme_mod.font("secondary", primary),
+                         padx=theme_mod.SPACING_SCALE[2],
+                         pady=theme_mod.SPACING_SCALE[0] + 2)
+
+    def show(self, result=None):
+        if result is not None:
+            self.result = result
+        self._render()
+        self.window.deiconify()
+        self.window.lift()
+        try:
+            self.window.focus_force()
+        except Exception:
+            pass
+        _center_on_parent(self.window, self.parent)
+
+    def close(self):
+        if self.app is not None:
+            try:
+                self.app._unregister_dialog("update", self.window)
+            except Exception:
+                pass
+            try:
+                if getattr(self.app, "_update_dialog", None) is self:
+                    self.app._update_dialog = None
+            except Exception:
+                pass
+        try:
+            self.window.destroy()
+        except Exception:
+            pass
+
+    def _render(self):
+        import tkinter as tk
+        result = self.result
+        latest = (result.latest_version or "") if result is not None else ""
+        current = (result.current_version or "") if result is not None else ""
+        self._title_label.configure(text="发现新版本 " + latest)
+        self._version_label.configure(
+            text="当前版本 " + current + "   ·   最新版本 " + latest)
+        summary = (result.summary or "") if result is not None else ""
+        self._summary_label.configure(text=summary)
+        if summary:
+            self._summary_label.pack(fill=tk.X, pady=(self._sp_sm, 0))
+        else:
+            self._summary_label.pack_forget()
+        self._status_var.set("")
+
+    def _install(self):
+        result = self.result
+        if self.app is not None and hasattr(self.app, "start_update_install"):
+            status, message = self.app.start_update_install(result)
+        else:
+            status, message = (update_prompt.INSTALL_NOT_WIRED,
+                               "更新执行器尚未接入。")
+        if status == update_prompt.INSTALL_STARTED:
+            self.close()
+            if self.app is not None:
+                self.app._open_update_about()
+            return
+        self._status_var.set(message)
+
+    def _defer(self):
+        if self.app is not None and hasattr(self.app, "defer_update"):
+            self.app.defer_update(self.result)
+        self.close()
+
+    def _skip(self):
+        result = self.result
+        if (self.app is not None and result is not None
+                and result.latest_version):
+            self.app.skip_update_version(result.latest_version)
+        self.close()
+
+
 class ServiceListPopup:
     """托盘右键弹窗：左栏 Nacos 服务、右栏 Jenkins 构建任务，等宽等高。
 
@@ -3627,6 +3773,7 @@ class TrayNotifyApp:
         self._update_remind_job = None
         self._last_update_prompt_version = ""
         self._last_update_prompt_at = 0.0
+        self._update_dialog = None
         self._dialogs = {}
         self._theme_job = None
         self._shortcut_sequences = []
@@ -4250,7 +4397,7 @@ class TrayNotifyApp:
         self.update_check_result = result
         self._refresh_update_dialogs()
         if outcome.should_prompt and not manual:
-            self._show_update_prompt(result)
+            self._prompt_update(result)
         if not manual:
             self._schedule_next_update_check(
                 update_prompt.AUTO_CHECK_INTERVAL_SECONDS * 1000)
@@ -4269,16 +4416,63 @@ class TrayNotifyApp:
         except Exception:
             pass
 
-    def _show_update_prompt(self, result):
-        latest = result.latest_version or ""
+    def _main_window_visible(self):
+        try:
+            return bool(self.root is not None
+                        and self.root.state() not in ("withdrawn", "iconic"))
+        except Exception:
+            return False
+
+    def _prompt_update(self, result):
+        """统一提示入口：主窗口可见时用弹窗，隐藏时用气泡；同一版本只提示一次"""
+        latest = (result.latest_version or "") if result is not None else ""
+        if not latest:
+            return False
         now = time.time()
         # 提醒与自动检查可能在同一秒内先后完成，同一版本只提示一次
-        if (latest and latest == self._last_update_prompt_version
+        if (latest == self._last_update_prompt_version
                 and now - self._last_update_prompt_at
                 < UPDATE_PROMPT_DEDUPE_SECONDS):
-            return
+            return False
         self._last_update_prompt_version = latest
         self._last_update_prompt_at = now
+        if self._main_window_visible():
+            self._open_update_dialog(result)
+        else:
+            self._show_update_prompt(result)
+        return True
+
+    def _open_update_dialog(self, result):
+        if self.root is None:
+            return
+        dialog = self._update_dialog
+        if dialog is not None:
+            try:
+                alive = bool(dialog.window.winfo_exists())
+            except Exception:
+                alive = False
+            if alive:
+                dialog.show(result)
+                return
+        dialog = UpdateDialog(self.root, self)
+        self._update_dialog = dialog
+        dialog.show(result)
+
+    def _prompt_update_on_show(self):
+        """主窗口显示时：有可用缓存就直接提示；完全没有缓存才异步查一次"""
+        if self._update_controller is None:
+            return
+        result = self.update_check_result
+        if result is not None:
+            if result.available:
+                self._prompt_update(result)
+            return
+        if self._update_controller.checking:
+            return
+        self.start_update_check(manual=False)
+
+    def _show_update_prompt(self, result):
+        latest = result.latest_version or ""
         lines = ["当前版本：" + result.current_version,
                  "最新版本：" + latest]
         if result.summary:
@@ -4333,7 +4527,7 @@ class TrayNotifyApp:
             return
         decision = self._update_controller.prompt_decision(result)
         if decision == update_prompt.PROMPT_ALLOWED:
-            self._show_update_prompt(result)
+            self._prompt_update(result)
 
     def _start_update_timers(self):
         """启动时恢复自动检查与稍后提醒两条排程"""
@@ -4584,6 +4778,7 @@ class TrayNotifyApp:
                 print("[APP] state after:", self.root.state())
             except Exception as e:
                 print("[APP] error:", e)
+        self._prompt_update_on_show()
 
     def _show_service_list_popup(self):
         """显示服务列表弹窗（单例复用）"""

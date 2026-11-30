@@ -105,6 +105,33 @@ function Write-AssistantLog {
     }
 }
 
+function Wait-ForProcessGone {
+    param([int]$Id, [int]$Seconds)
+    if ($Id -le 0) { return }
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        $running = Get-Process -Id $Id -ErrorAction SilentlyContinue
+        if ($null -eq $running) { return }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+# 清掉超过 1 小时的残留解压目录：它们来自被强杀的进程，既占空间也可能干扰新版
+function Remove-StaleMeiDirs {
+    try {
+        $deadline = (Get-Date).AddHours(-1)
+        $stale = @(Get-ChildItem -Path $env:TEMP -Directory -Filter "_MEI*" -ErrorAction SilentlyContinue |
+                   Where-Object { $_.LastWriteTime -lt $deadline })
+        foreach ($d in $stale) {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($stale.Count -gt 0) {
+            Write-AssistantLog ("removed stale _MEI dirs: " + $stale.Count)
+        }
+    } catch {
+    }
+}
+
 function Get-MeiState {
     $result = @()
     try {
@@ -188,19 +215,11 @@ Write-AssistantLog ("start target=" + $TargetExe + " new=" + $NewExe + " mei=" +
 # 因此退出之后仍对文件锁做重试，绝不只等一次 PID 就立即替换。
 # ParentProcessId 是打包后应用自己的引导进程，等它退出才说明旧的 _MEI 解压目录
 # 已经清理完毕，避免与新版启动形成竞争。
-$waitIds = @($ProcessId)
+Wait-ForProcessGone -Id $ProcessId -Seconds $TimeoutSeconds
 if ($ParentProcessId -gt 0 -and $ParentProcessId -ne $ProcessId) {
-    $waitIds += $ParentProcessId
+    Wait-ForProcessGone -Id $ParentProcessId -Seconds ([Math]::Min($TimeoutSeconds, 10))
 }
-foreach ($waitId in $waitIds) {
-    $waitDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ((Get-Date) -lt $waitDeadline) {
-        $running = Get-Process -Id $waitId -ErrorAction SilentlyContinue
-        if ($null -eq $running) { break }
-        Start-Sleep -Milliseconds 200
-    }
-}
-Write-AssistantLog ("old process gone ids=" + ($waitIds -join ",") + " mei=" + (Get-MeiState))
+Write-AssistantLog ("old process gone app=" + $ProcessId + " boot=" + $ParentProcessId + " mei=" + (Get-MeiState))
 
 $pending = $TargetExe + ".pending"
 $hasBackup = $false
@@ -260,6 +279,7 @@ if ($CleanupDir -and (Test-Path -LiteralPath $CleanupDir)) {
     Remove-Item -LiteralPath $CleanupDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Remove-StaleMeiDirs
 if (-not (Start-TargetApp)) {
     $failure = "新版启动后主窗口未出现，重试 " + $LaunchMaxAttempts + " 次仍未启动。"
     if ($hasBackup -and (Test-Path -LiteralPath $BackupExe)) {

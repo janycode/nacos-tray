@@ -31,7 +31,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2.6"
+APP_VERSION = "v2.2.7"
 UPDATE_CHECK_START_DELAY_MS = 3000
 UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
@@ -232,6 +232,10 @@ JENKINS_CARD_FIELD_LABELS = [
     ("dnd", "免打扰标记"),
 ]
 CHANGELOG = [
+    ("v2.2.7", "TrayNotify_v2.2.7.exe", [
+        "更新前清理超过 1 小时的残留 _MEI 解压目录，避免旧解压残留堆积",
+        "限制等待 PyInstaller 引导进程的时长，异常情况下更新不再长时间卡住",
+    ]),
     ("v2.2.6", "TrayNotify_v2.2.6.exe", [
         "更新助手增加诊断日志（.tray-notify/update-assistant.log），逐次记录替换与启动过程，便于定位启动失败",
         "替换前等待 PyInstaller 引导进程也退出，避免旧解压目录的清理与新版启动竞争",

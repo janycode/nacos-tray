@@ -31,7 +31,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2.0"
+APP_VERSION = "v2.2.1"
 UPDATE_CHECK_START_DELAY_MS = 3000
 UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
@@ -232,7 +232,7 @@ JENKINS_CARD_FIELD_LABELS = [
     ("dnd", "免打扰标记"),
 ]
 CHANGELOG = [
-    ("v2.2.0", "TrayNotify_v2.2.0.exe", [
+    ("v2.2.1", "TrayNotify_v2.2.1.exe", [
         "新增自动更新：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启，失败自动回滚",
         "新增发布门禁：标签、程序版本与更新记录必须一致，Release 必须附带版本化 exe 与 SHA256SUMS.txt",
         "适配 Nacos v3 Open API，兼容服务端与管理控制台端口，并自动识别根路径或 /nacos 前缀",

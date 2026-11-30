@@ -11,9 +11,9 @@ This script is the single source of truth for the release contract enforced by
 
 Usage::
 
-    python .github/scripts/release_contract.py check --tag v2.2.0
+    python .github/scripts/release_contract.py check --tag v2.2.1
     python .github/scripts/release_contract.py check-version
-    python .github/scripts/release_contract.py sha256 --output dist/SHA256SUMS.txt dist/TrayNotify_v2.2.0.exe
+    python .github/scripts/release_contract.py sha256 --output dist/SHA256SUMS.txt dist/TrayNotify_v2.2.1.exe
     python .github/scripts/release_contract.py verify dist/SHA256SUMS.txt
 """
 

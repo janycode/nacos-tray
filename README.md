@@ -64,7 +64,7 @@ Windows 系统托盘通知工具，把多个外部系统的状态变化汇总成
 
 ### 直接使用
 
-从 [Releases](https://github.com/janycode/nacos-tray/releases/latest) 下载最新的 `TrayNotify_vX.Y.exe`，双击运行即可，无需安装 Python。
+从 [Releases](https://github.com/janycode/nacos-tray/releases/latest) 下载最新的 `TrayNotify_vX.Y.Z.exe`，双击运行即可，无需安装 Python。
 
 首次启动后：
 
@@ -211,16 +211,23 @@ pyinstaller --noconfirm --clean --onefile --windowed --name TrayNotify_v2.0 --ic
 
 发布新版本：
 
-1. 更新 `main.py` 中的 `APP_VERSION` 和 `CHANGELOG`。
+1. 更新 `main.py` 中的 `APP_VERSION` 和 `CHANGELOG`，版本使用 `vMAJOR.MINOR.PATCH`。
 2. 提交并推送 `main`。
-3. 创建并推送版本标签：
+3. 创建并推送版本标签（必须与 `APP_VERSION` 一致）：
 
 ```bash
-git tag vX.Y
-git push origin vX.Y
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-Actions 会在 Windows runner 上构建单文件 exe，从 `CHANGELOG` 提取当前版本的更新内容，创建 GitHub Release 并上传 `TrayNotify_vX.Y.exe`。
+工作流会先运行单元测试并校验标签、`APP_VERSION` 与 `CHANGELOG` 首项一致，任何一项不通过都不会发布。通过后在 Windows runner 上构建单文件 exe，生成 `SHA256SUMS.txt`，创建 GitHub Release 并上传 `TrayNotify_vX.Y.Z.exe` 与 `SHA256SUMS.txt`（先以草稿创建，资产齐全后才发布为正式版）。更新说明继续从 `CHANGELOG` 提取。
+
+校验下载的 exe：
+
+```bash
+python .github/scripts/release_contract.py verify SHA256SUMS.txt
+# 或 Git Bash: sha256sum -c SHA256SUMS.txt
+```
 
 ## 项目结构
 
@@ -236,6 +243,7 @@ Actions 会在 Windows runner 上构建单文件 exe，从 `CHANGELOG` 提取当
 | `tray.py` / `tray_v2.py` | Win32 系统托盘实现（v2 含图标矩形查询） |
 | `TrayNotify_v2.0.spec` | 当前版本 PyInstaller 打包配置 |
 | `.github/workflows/release.yml` | 标签触发的自动构建与发布 |
+| `.github/scripts/release_contract.py` | 版本一致性门禁与 SHA256SUMS 生成/复核 |
 | `docs/adr/` | 架构决策记录 |
 | `GLOSSARY.md` | 领域术语表 |
 

@@ -21,6 +21,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Run unit tests
+        run: python -m unittest -v
+
+      - name: Check release contract
+        run: python .github/scripts/release_contract.py check --tag "${{ github.ref_name }}"
+
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
@@ -35,6 +41,17 @@ jobs:
             --add-data "nacos.ico;." `
             main.py
 
+      - name: Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          python .github/scripts/release_contract.py sha256 `
+            --output dist/SHA256SUMS.txt `
+            "dist/TrayNotify_$tag.exe"
+
+      - name: Verify SHA256SUMS
+        run: python .github/scripts/release_contract.py verify dist/SHA256SUMS.txt
+
       - name: Generate release notes
         run: python .github/scripts/release_notes.py
         env:
@@ -47,4 +64,9 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $exe = "dist/TrayNotify_$tag.exe"
-          gh release create $tag $exe --title $tag --notes-file release-notes.md
+          $sums = "dist/SHA256SUMS.txt"
+          if (!(Test-Path $exe)) { throw "missing required asset: $exe" }
+          if (!(Test-Path $sums)) { throw "missing required asset: $sums" }
+          gh release create $tag --title $tag --notes-file release-notes.md --draft
+          gh release upload $tag $exe $sums
+          gh release edit $tag --draft=false --latest

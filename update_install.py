@@ -27,6 +27,11 @@ COUNTDOWN_SECONDS = 5
 ASSISTANT_TIMEOUT_SECONDS = 90
 ASSISTANT_SCRIPT_NAME = "update_assistant.ps1"
 ERROR_FILE_NAME = "update-error.json"
+# 替换后先等一会再启动：杀软常扫描刚落盘的新 exe，而 onefile 偏要在这时解压 DLL
+PRE_LAUNCH_DELAY_SECONDS = 3
+# 启动后观察的宽限窗口；窗口内退出视为启动失败并重试
+LAUNCH_GRACE_SECONDS = 5
+LAUNCH_MAX_ATTEMPTS = 2
 
 # 安装会话阶段
 PHASE_IDLE = "idle"
@@ -51,20 +56,23 @@ _ASSISTANT_SCRIPT = r"""param(
     [Parameter(Mandatory = $true)][string]$ErrorFile,
     [string]$CleanupDir = "",
     [int]$TimeoutSeconds = 90,
+    [int]$PreLaunchDelaySeconds = 3,
+    [int]$LaunchGraceSeconds = 5,
+    [int]$LaunchMaxAttempts = 2,
     [switch]$SkipLaunch
 )
 
 $ErrorActionPreference = "Stop"
 
 function Write-UpdateError {
-    param([string]$Message)
+    param([string]$Message, [string]$Reason = "replace-failed")
     try {
         $folder = [System.IO.Path]::GetDirectoryName($ErrorFile)
         if ($folder) {
             [System.IO.Directory]::CreateDirectory($folder) | Out-Null
         }
         $payload = [ordered]@{
-            reason = "replace-failed"
+            reason = $Reason
             message = $Message
             target = $TargetExe
             backup = $BackupExe
@@ -75,13 +83,35 @@ function Write-UpdateError {
     }
 }
 
-function Start-TargetApp {
-    if ($SkipLaunch) { return }
+# 启动一次并观察一个宽限窗口：窗口内进程退出即视为启动失败。
+function Start-TargetAppOnce {
     try {
         $folder = [System.IO.Path]::GetDirectoryName($TargetExe)
-        Start-Process -FilePath $TargetExe -WorkingDirectory $folder | Out-Null
+        $process = Start-Process -FilePath $TargetExe -WorkingDirectory $folder -PassThru
     } catch {
+        return $false
     }
+    $deadline = (Get-Date).AddSeconds($LaunchGraceSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($process.HasExited) { return $false }
+        Start-Sleep -Milliseconds 200
+    }
+    return $true
+}
+
+# 返回 $true 表示启动成功；$SkipLaunch 时直接返回成功。
+function Start-TargetApp {
+    if ($SkipLaunch) { return $true }
+    if ($PreLaunchDelaySeconds -gt 0) {
+        Start-Sleep -Seconds $PreLaunchDelaySeconds
+    }
+    for ($attempt = 1; $attempt -le $LaunchMaxAttempts; $attempt++) {
+        if (Start-TargetAppOnce) { return $true }
+        if ($attempt -lt $LaunchMaxAttempts) {
+            Start-Sleep -Seconds $LaunchGraceSeconds
+        }
+    }
+    return $false
 }
 
 function Copy-WithRetry {
@@ -167,7 +197,29 @@ if (Test-Path -LiteralPath $pending) {
 if ($CleanupDir -and (Test-Path -LiteralPath $CleanupDir)) {
     Remove-Item -LiteralPath $CleanupDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-Start-TargetApp
+
+if (-not (Start-TargetApp)) {
+    $failure = "新版启动后立即退出，重试 " + $LaunchMaxAttempts + " 次仍失败。"
+    if ($hasBackup -and (Test-Path -LiteralPath $BackupExe)) {
+        try {
+            Copy-WithRetry -Source $BackupExe -Destination $TargetExe -Seconds 10
+            $failure += " 已恢复旧版。"
+        } catch {
+            $failure += " 恢复旧版失败：" + $_.Exception.Message
+        }
+    } else {
+        $failure += " 没有可用的旧版备份，未做恢复。"
+    }
+    Write-UpdateError -Message $failure -Reason "launch-failed"
+    try {
+        $folder = [System.IO.Path]::GetDirectoryName($TargetExe)
+        Start-Process -FilePath $TargetExe -WorkingDirectory $folder | Out-Null
+    } catch {
+    }
+    Remove-AssistantFiles
+    exit 1
+}
+
 Remove-AssistantFiles
 exit 0
 """
@@ -274,6 +326,9 @@ def write_assistant_script(directory=None):
 def build_assistant_arguments(process_id, target_exe, new_exe, backup_exe,
                               error_file, cleanup_dir="",
                               timeout_seconds=ASSISTANT_TIMEOUT_SECONDS,
+                              pre_launch_delay_seconds=PRE_LAUNCH_DELAY_SECONDS,
+                              launch_grace_seconds=LAUNCH_GRACE_SECONDS,
+                              launch_max_attempts=LAUNCH_MAX_ATTEMPTS,
                               skip_launch=False):
     """构造 PowerShell 参数列表；调用方始终以列表传参，不拼接命令行。"""
     arguments = [
@@ -283,6 +338,9 @@ def build_assistant_arguments(process_id, target_exe, new_exe, backup_exe,
         "-BackupExe", os.path.abspath(str(backup_exe)),
         "-ErrorFile", os.path.abspath(str(error_file)),
         "-TimeoutSeconds", str(int(timeout_seconds)),
+        "-PreLaunchDelaySeconds", str(int(pre_launch_delay_seconds)),
+        "-LaunchGraceSeconds", str(int(launch_grace_seconds)),
+        "-LaunchMaxAttempts", str(int(launch_max_attempts)),
     ]
     if cleanup_dir:
         arguments.extend(

@@ -31,7 +31,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2.2"
+APP_VERSION = "v2.2.3"
 UPDATE_CHECK_START_DELAY_MS = 3000
 UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
@@ -232,6 +232,9 @@ JENKINS_CARD_FIELD_LABELS = [
     ("dnd", "免打扰标记"),
 ]
 CHANGELOG = [
+    ("v2.2.3", "TrayNotify_v2.2.3.exe", [
+        "修复热更新后新版启动即退时用户被留在坏版本：替换后延迟几秒再启动，并观察宽限窗口，进程立刻退出则重试一次，仍失败自动恢复旧版并提示",
+    ]),
     ("v2.2.2", "TrayNotify_v2.2.2.exe", [
         "主界面打开时弹窗提示新版本：主窗口可见时以弹窗展示当前版本、最新版本与说明，主窗口隐藏时仍用通知气泡",
         "主窗口打开时若没有缓存结果会自动补查一次，不再受 24 小时自动检查节奏影响",

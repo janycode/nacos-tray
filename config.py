@@ -16,6 +16,8 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 NOTES_FILE = CONFIG_DIR / "notes.json"
 DND_FILE = CONFIG_DIR / "dnd.json"
 JENKINS_STATE_FILE = CONFIG_DIR / "jenkins_state.json"
+UPDATE_STATE_FILE = CONFIG_DIR / "update_state.json"
+UPDATE_ERROR_FILE = CONFIG_DIR / "update-error.json"
 
 RUN_KEY = "TrayNotify"
 LEGACY_RUN_KEY = "NacosTray"
@@ -28,6 +30,15 @@ DEFAULT_CARD_FIELDS = {
     "port": True,
     "online": True,
     "last_online": True,
+    "note": True,
+    "dnd": True,
+}
+DEFAULT_JENKINS_CARD_FIELDS = {
+    "build": True,
+    "branch": True,
+    "start": True,
+    "end": False,
+    "duration": True,
     "note": True,
     "dnd": True,
 }
@@ -124,6 +135,7 @@ def _default_config():
         "card_density": "normal",
         "card_name_size": "normal",
         "card_fields": dict(DEFAULT_CARD_FIELDS),
+        "jenkins_card_fields": dict(DEFAULT_JENKINS_CARD_FIELDS),
         "table_row_height": "normal",
         "table_striped": True,
         "shortcuts": dict(DEFAULT_SHORTCUTS),
@@ -208,6 +220,12 @@ def load_config():
     for field, default in DEFAULT_CARD_FIELDS.items():
         fields.setdefault(field, default)
     cfg["card_fields"] = fields
+    jenkins_fields = cfg.get("jenkins_card_fields")
+    if not isinstance(jenkins_fields, dict):
+        jenkins_fields = {}
+    for field, default in DEFAULT_JENKINS_CARD_FIELDS.items():
+        jenkins_fields.setdefault(field, default)
+    cfg["jenkins_card_fields"] = jenkins_fields
     cfg.setdefault("table_row_height", "normal")
     cfg.setdefault("table_striped", True)
     shortcuts = cfg.get("shortcuts")

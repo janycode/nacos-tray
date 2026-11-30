@@ -21,6 +21,9 @@ STYLE_CARD = "card"
 STYLE_GRADIENT = "gradient"
 STYLE_MINIMAL = "minimal"
 
+# 更新提示不隶属任何可关闭的通知源，始终直通
+SOURCE_UPDATE = "update"
+
 STYLE_OPTIONS = [
     (STYLE_DEFAULT, "默认通知"),
     (STYLE_CARD, "卡片浮窗"),
@@ -242,6 +245,7 @@ class BubbleWindow:
         self._paused = False
         self._closed = False
         self._destroyed = False
+        self._clicked = False
         self._timer = None
         self._fade_job = None
 
@@ -469,6 +473,7 @@ class BubbleWindow:
     def _on_click(self, event=None):
         if self._closed:
             return
+        self._clicked = True
         event_data = dict(self.event)
         self.close()
         self.manager.handle_click(event_data)
@@ -543,6 +548,8 @@ class BubbleWindow:
             manager._drain()
         except Exception as exc:
             print("Bubble cleanup failed: " + str(exc))
+        if not self._clicked:
+            manager.handle_dismiss(self.event)
 
 
 class NotifierCenter:
@@ -557,15 +564,21 @@ class NotifierCenter:
         self._enabled_sources_getter = enabled_sources
         self._active = []
         self._queue = []
+        self._dismissing_all = False
 
     def _source_enabled(self, source):
+        """空来源与更新提示直通；已知来源按开关过滤，未知来源不再放行。"""
+        if not source:
+            return True
+        if source == SOURCE_UPDATE:
+            return True
         getter = self._enabled_sources_getter
         if getter is None:
             return True
         try:
             enabled = getter()
-            if not enabled:
-                return False
+            if not isinstance(enabled, dict):
+                return True
             return bool(enabled.get(source))
         except Exception:
             return True
@@ -704,12 +717,28 @@ class NotifierCenter:
         except Exception as exc:
             print("Notification click failed: " + str(exc))
 
+    def handle_dismiss(self, event):
+        """自绘气泡未被点击就关闭时通知调用方；退出时批量关闭不算。"""
+        if self._dismissing_all:
+            return
+        callback = event.get("on_dismiss")
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception as exc:
+            print("Notification dismiss failed: " + str(exc))
+
     def dismiss_all(self):
-        self._queue = []
-        for bubble in list(self._active):
-            bubble.close(immediate=True)
-        self._active = []
-        self._relayout()
+        self._dismissing_all = True
+        try:
+            self._queue = []
+            for bubble in list(self._active):
+                bubble.close(immediate=True)
+            self._active = []
+            self._relayout()
+        finally:
+            self._dismissing_all = False
 
     def _send_native(self, event):
         tray = self._tray_getter()
@@ -728,6 +757,19 @@ class NotifierCenter:
                 cut = cut.rsplit("\n", 1)[0]
             body = cut + "\n..."
         try:
+            callbacks = getattr(tray, "callbacks", None)
+            if isinstance(callbacks, dict):
+                if event.get("clickable"):
+                    callbacks["balloon_click"] = (
+                        lambda: self.handle_click(event))
+                else:
+                    callbacks.pop("balloon_click", None)
+                # 系统气泡关闭/超时与自绘气泡一致：未点击就消失按 dismiss 处理
+                if event.get("on_dismiss") is not None:
+                    callbacks["balloon_timeout"] = (
+                        lambda: self.handle_dismiss(event))
+                else:
+                    callbacks.pop("balloon_timeout", None)
             tray.show_balloon(event.get("title", ""), body, icon)
         except Exception as exc:
             print("Native balloon failed: " + str(exc))

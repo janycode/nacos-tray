@@ -12,6 +12,8 @@ WM_TRAYICON = WM_USER + 1
 WM_COMMAND = 0x0111
 WM_RBUTTONUP = 0x0205
 WM_LBUTTONDBLCLK = 0x0203
+NIN_BALLOONTIMEOUT = 0x0404
+NIN_BALLOONUSERCLICK = 0x0405
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 
@@ -206,6 +208,14 @@ class TrayIcon:
                     if "double_click" in self.callbacks and self.tk_root:
                         self.tk_root.after(0, self.callbacks["double_click"])
                     return 0
+                elif lparam == NIN_BALLOONTIMEOUT:
+                    if "balloon_timeout" in self.callbacks and self.tk_root:
+                        self.tk_root.after(0, self.callbacks["balloon_timeout"])
+                    return 0
+                elif lparam == NIN_BALLOONUSERCLICK:
+                    if "balloon_click" in self.callbacks and self.tk_root:
+                        self.tk_root.after(0, self.callbacks["balloon_click"])
+                    return 0
             elif msg == WM_COMMAND:
                 menu_id = wparam & 0xFFFF
                 if menu_id in self.callbacks and self.tk_root:
@@ -321,9 +331,15 @@ class TrayIcon:
             user32.DestroyMenu(self.hmenu)
         self.hmenu = user32.CreatePopupMenu()
         _dc = self.callbacks.get("double_click")
+        _bc = self.callbacks.get("balloon_click")
+        _bt = self.callbacks.get("balloon_timeout")
         self.callbacks = {}
         if _dc:
             self.callbacks["double_click"] = _dc
+        if _bc:
+            self.callbacks["balloon_click"] = _bc
+        if _bt:
+            self.callbacks["balloon_timeout"] = _bt
         self._next_id = 1000
         for item in self._menu_items:
             if item is None:

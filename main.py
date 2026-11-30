@@ -18,6 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 import theme as theme_mod
+import update_check
+import update_prompt
+import update_install
 import notifier as notifier_mod
 import daozai_sink
 from nacos_client import NacosClient
@@ -28,10 +31,13 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.1"
+APP_VERSION = "v2.2.0"
+UPDATE_CHECK_START_DELAY_MS = 3000
+UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
 SOURCE_NACOS = "nacos"
 SOURCE_JENKINS = "jenkins"
+SOURCE_UPDATE = "update"
 SOURCE_LABELS = [(SOURCE_NACOS, "Nacos"), (SOURCE_JENKINS, "Jenkins")]
 
 try:
@@ -45,6 +51,19 @@ def show_error(msg):
         ctypes.windll.user32.MessageBoxW(0, str(msg), APP_NAME + " Error", 0x10)
     except:
         print("ERROR: " + str(msg))
+
+
+def _format_bytes(value):
+    """把字节数格式化为下载进度文本"""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        number = 0
+    if number >= 1024 * 1024:
+        return "%.1f" % (number / 1048576.0) + " MB"
+    if number >= 1024:
+        return "%.1f" % (number / 1024.0) + " KB"
+    return str(number) + " B"
 
 
 def _icon_path():
@@ -203,7 +222,27 @@ CARD_FIELD_LABELS = [
     ("note", "备注名"),
     ("dnd", "免打扰标记"),
 ]
+JENKINS_CARD_FIELD_LABELS = [
+    ("build", "构建号"),
+    ("branch", "分支"),
+    ("start", "开始时间"),
+    ("end", "结束时间"),
+    ("duration", "用时"),
+    ("note", "备注名"),
+    ("dnd", "免打扰标记"),
+]
 CHANGELOG = [
+    ("v2.2.0", "TrayNotify_v2.2.0.exe", [
+        "新增自动更新：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启，失败自动回滚",
+        "新增发布门禁：标签、程序版本与更新记录必须一致，Release 必须附带版本化 exe 与 SHA256SUMS.txt",
+        "适配 Nacos v3 Open API，兼容服务端与管理控制台端口，并自动识别根路径或 /nacos 前缀",
+        "Jenkins 新增卡片视图：一个任务一张卡片，顺序与托盘弹窗一致（最近构建时间倒序，未构建最后），与 Nacos 共用视图模式",
+        "外观设置新增 Jenkins 卡片字段配置，名称字号等设置两个来源共用",
+        "搜索同时匹配 Jenkins 任务名、备注、项目与分支",
+        "Jenkins 卡片以父路径为副标题，顶层 Job 不显示副标题，「备注名」字段开关生效",
+        "设置 → 关于 → 更新记录改为可折叠：首条默认展开、其余折叠，点击头部整行切换，条目互不影响且折叠状态不持久化",
+        "发布流水线加固：新增 PR 门禁与 workflow_dispatch 手动重跑，发布前冒烟测试 exe；客户端版本检查改为从官方 Release 列表取语义版本最高的正式版本，补发旧版本不会遮蔽新版",
+    ]),
     ("v2.1", "TrayNotify_v2.1.exe", [
         "构建环境按分支识别（main/master=生产，test=测试）",
         "首页来源地址完整展示，不再截断",
@@ -293,6 +332,21 @@ CHANGELOG = [
         "一键上线、一键下线",
     ]),
 ]
+
+
+def changelog_default_open(changelog):
+    """更新记录默认展开的条目索引：仅第一条（最新正式版本）"""
+    return {0} if changelog else set()
+
+
+def changelog_toggle(open_indices, index):
+    """切换一条更新记录的展开状态，返回新的索引集合；条目之间互不影响"""
+    toggled = set(open_indices)
+    if index in toggled:
+        toggled.discard(index)
+    else:
+        toggled.add(index)
+    return toggled
 
 
 class ThinScrollbar(tk.Canvas):
@@ -453,6 +507,8 @@ class SettingsDialog:
         self._scroll_pos = 0.0
         self._appearance_canvas = None
         self._about_canvas = None
+        self._changelog_open = changelog_default_open(CHANGELOG)
+        self._changelog_entries = []
         self._notes_trees = {}
         self._capture_action = None
         self._shortcut_widgets = {}
@@ -526,6 +582,11 @@ class SettingsDialog:
             field: tk.BooleanVar(value=bool(fields.get(field, default)))
             for field, default in config.DEFAULT_CARD_FIELDS.items()
         }
+        jenkins_fields = self.base_cfg.get("jenkins_card_fields") or {}
+        self._jenkins_card_field_vars = {
+            field: tk.BooleanVar(value=bool(jenkins_fields.get(field, default)))
+            for field, default in config.DEFAULT_JENKINS_CARD_FIELDS.items()
+        }
         row_height = self.base_cfg.get("table_row_height", "normal")
         if row_height not in TABLE_ROW_HEIGHTS:
             row_height = "normal"
@@ -595,6 +656,8 @@ class SettingsDialog:
         self._shortcut_widgets = {}
         self._appearance_canvas = None
         self._about_canvas = None
+        self._changelog_entries = []
+        self._reset_changelog_state()
         self._notes_trees = {}
         self._nav_source_labels = {}
         self._disabled_pages = {}
@@ -852,15 +915,21 @@ class SettingsDialog:
         caption("密度")
         self._segmented(inner, [("compact", "紧凑"), ("normal", "标准"), ("comfortable", "宽松")],
                         self._card_density_var)
-        caption("服务名字号")
+        caption("名称字号")
         self._segmented(inner, [("small", "小"), ("normal", "标准"), ("large", "大"), ("xlarge", "特大")],
                         self._card_name_size_var)
-        caption("显示字段")
+        caption("Nacos 卡片字段")
         fields_wrap = tk.Frame(inner, bg=COLORS["bg_main"])
         fields_wrap.pack(fill=tk.X, pady=(0, sp_sm))
         for field, label in CARD_FIELD_LABELS:
             self._check_button(fields_wrap, label,
                                self._card_field_vars[field]).pack(side=tk.LEFT, padx=(0, sp_md))
+        caption("Jenkins 卡片字段")
+        jenkins_fields_wrap = tk.Frame(inner, bg=COLORS["bg_main"])
+        jenkins_fields_wrap.pack(fill=tk.X, pady=(0, sp_sm))
+        for field, label in JENKINS_CARD_FIELD_LABELS:
+            self._check_button(jenkins_fields_wrap, label,
+                               self._jenkins_card_field_vars[field]).pack(side=tk.LEFT, padx=(0, sp_md))
 
         self._section(inner, "表格")
         caption("行高")
@@ -1182,6 +1251,7 @@ class SettingsDialog:
         for i, (label, value) in enumerate([
             ("应用名称", APP_NAME),
             ("当前版本", APP_VERSION),
+            ("运行方式", "独立程序" if getattr(sys, "frozen", False) else "源码（Python）"),
             ("通知源", "Nacos v3.x / Jenkins 2.x"),
             ("作者", "JiangYuan"),
             ("邮箱", "yuan62387@qq.com"),
@@ -1194,6 +1264,7 @@ class SettingsDialog:
                       font=theme_mod.font("body" if label != "应用名称" else "title",
                                          label == "应用名称"),
                       foreground=COLORS["text_primary"]).grid(row=i, column=1, sticky=tk.W, pady=1)
+        self._build_update_section(page)
         ttk.Separator(page, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(sp_sm, sp_xs))
         ttk.Label(page, text="更新记录", font=theme_mod.font("secondary", True),
                   foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
@@ -1210,18 +1281,359 @@ class SettingsDialog:
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self._about_canvas = canvas
-        for version, name, items in CHANGELOG:
-            tk.Label(inner, text=version + "  " + name, bg=COLORS["bg_main"],
-                     fg=COLORS["text_primary"],
-                     font=theme_mod.font("body", True), anchor=tk.W,
-                     justify=tk.LEFT, wraplength=520).pack(fill=tk.X, pady=(sp_sm, sp_xs))
-            for item in items:
-                tk.Label(inner, text="• " + item, bg=COLORS["bg_main"],
-                         fg=COLORS["text_secondary"],
-                         font=theme_mod.font("secondary"), anchor=tk.W,
-                         justify=tk.LEFT, wraplength=520).pack(
-                    fill=tk.X, padx=(sp_md, 0))
+        for index, (version, name, items) in enumerate(CHANGELOG):
+            self._changelog_entries.append(
+                self._build_changelog_entry(inner, index, version, name, items))
+        self._apply_changelog_state()
         return page
+
+    def _build_changelog_entry(self, parent, index, version, name, items):
+        """构建单条可折叠的更新记录：头部一行 + 内容一个 Frame"""
+        import tkinter as tk
+        sp_xs, sp_sm, sp_md = theme_mod.SPACING_SCALE[0], theme_mod.SPACING_SCALE[1], theme_mod.SPACING_SCALE[2]
+        block = tk.Frame(parent, bg=COLORS["bg_main"])
+        block.pack(fill=tk.X)
+        head = tk.Frame(block, bg=COLORS["bg_main"], cursor="hand2")
+        head.pack(fill=tk.X, pady=(sp_sm, sp_xs))
+        arrow = tk.Label(head, text="", bg=COLORS["bg_main"],
+                         fg=COLORS["text_secondary"],
+                         font=theme_mod.font("secondary", True), anchor=tk.W)
+        arrow.pack(side=tk.LEFT)
+        tk.Label(head, text=version, bg=COLORS["bg_main"],
+                 fg=COLORS["text_primary"],
+                 font=theme_mod.font("body", True), anchor=tk.W).pack(
+            side=tk.LEFT, padx=(2, 0))
+        tk.Label(head, text=name + "  ·  " + str(len(items)) + " 条",
+                 bg=COLORS["bg_main"], fg=COLORS["text_secondary"],
+                 font=theme_mod.font("secondary"), anchor=tk.W).pack(
+            side=tk.LEFT, padx=(sp_sm, 0))
+        body = tk.Frame(block, bg=COLORS["bg_main"])
+        for item in items:
+            tk.Label(body, text="• " + item, bg=COLORS["bg_main"],
+                     fg=COLORS["text_secondary"],
+                     font=theme_mod.font("secondary"), anchor=tk.W,
+                     justify=tk.LEFT, wraplength=520).pack(
+                fill=tk.X, padx=(sp_md, 0))
+        for widget in [head] + head.winfo_children():
+            widget.bind("<Button-1>", lambda e, i=index: self._toggle_changelog(i))
+        return {"block": block, "head": head, "arrow": arrow, "body": body}
+
+    def _apply_changelog_state(self):
+        """按当前展开集合显示/隐藏各条内容，并更新头部箭头"""
+        for index, entry in enumerate(getattr(self, "_changelog_entries", [])):
+            expanded = index in self._changelog_open
+            entry["arrow"].configure(text="▼" if expanded else "▶")
+            if expanded:
+                entry["body"].pack(fill=tk.X)
+            else:
+                entry["body"].pack_forget()
+
+    def _toggle_changelog(self, index):
+        """切换一条更新记录的展开状态"""
+        self._changelog_open = changelog_toggle(self._changelog_open, index)
+        self._apply_changelog_state()
+
+    def _reset_changelog_state(self):
+        """重建时重置折叠状态：只展开第一条"""
+        self._changelog_open = changelog_default_open(CHANGELOG)
+
+    def _build_update_section(self, parent):
+        """关于页更新区：检查按钮、最近结果与立即更新/稍后/跳过操作"""
+        import tkinter as tk
+        from tkinter import ttk
+        sp_xs, sp_sm = theme_mod.SPACING_SCALE[0], theme_mod.SPACING_SCALE[1]
+        head = ttk.Frame(parent)
+        head.pack(fill=tk.X, pady=(sp_sm, sp_xs))
+        ttk.Label(head, text="更新", font=theme_mod.font("secondary", True),
+                  foreground=COLORS["text_secondary"]).pack(side=tk.LEFT)
+        self._update_button = ttk.Button(head, text="检查更新",
+                                         command=self._check_update)
+        self._update_button.pack(side=tk.RIGHT)
+        self._update_busy = False
+        self._update_result = None
+        self._update_primary_var = tk.StringVar(value="")
+        self._update_detail_var = tk.StringVar(value="")
+        self._update_meta_var = tk.StringVar(value="")
+        self._update_status_var = tk.StringVar(value="")
+        self._update_primary_label = ttk.Label(
+            parent, textvariable=self._update_primary_var,
+            font=theme_mod.font("body", True),
+            foreground=COLORS["text_primary"])
+        self._update_primary_label.pack(anchor=tk.W)
+        ttk.Label(parent, textvariable=self._update_detail_var,
+                  font=theme_mod.font("secondary"),
+                  foreground=COLORS["text_secondary"],
+                  justify=tk.LEFT, wraplength=520).pack(anchor=tk.W, pady=(2, 0))
+        ttk.Label(parent, textvariable=self._update_meta_var,
+                  font=theme_mod.font("micro"),
+                  foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
+        self._update_actions = ttk.Frame(parent)
+        self._update_actions.pack(anchor=tk.W, pady=(sp_xs, 0))
+        self._update_install_button = ttk.Button(
+            self._update_actions, text="立即更新", command=self._install_update)
+        self._update_defer_button = ttk.Button(
+            self._update_actions, text="稍后提醒", command=self._defer_update)
+        self._update_skip_button = ttk.Button(
+            self._update_actions, text="跳过此版本", command=self._skip_update)
+        self._update_cancel_button = ttk.Button(
+            self._update_actions, text="取消更新", command=self._cancel_update)
+        self._update_status_label = ttk.Label(
+            parent, textvariable=self._update_status_var,
+            font=theme_mod.font("micro"),
+            foreground=COLORS["text_secondary"],
+            justify=tk.LEFT, wraplength=520)
+        self._update_status_label.pack(anchor=tk.W, pady=(2, 0))
+        if not getattr(sys, "frozen", False):
+            ttk.Label(parent, text="源码运行模式：仅检查并展示版本，不会下载或替换程序",
+                      font=theme_mod.font("micro"),
+                      foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
+        self._render_update_section()
+
+    def _stored_update_result(self):
+        if self.app is not None:
+            return getattr(self.app, "update_check_result", None)
+        return self._update_result
+
+    def _store_update_result(self, result):
+        """检查结果挂在应用对象上，关闭并重开设置后仍可见"""
+        if self.app is not None:
+            self.app.update_check_result = result
+        else:
+            self._update_result = result
+
+    def _check_update(self):
+        """手动检查不受 24 小时节奏限制，但与自动检查共用单任务保护"""
+        if self._update_busy:
+            return
+        if self.app is not None and hasattr(self.app, "start_update_check"):
+            self.app.start_update_check(manual=True)
+            self._on_update_result(busy=True)
+            return
+        self._update_busy = True
+        try:
+            self._update_button.configure(state="disabled")
+        except Exception:
+            pass
+        self._update_primary_var.set("正在检查更新…")
+        self._update_detail_var.set("正在查询官方仓库的最新稳定版本。")
+        self._update_meta_var.set("")
+        self._update_status_var.set("")
+        try:
+            self._update_primary_label.configure(foreground=COLORS["text_secondary"])
+        except Exception:
+            pass
+
+        def work():
+            result = update_check.check_for_update(APP_VERSION)
+            self._store_update_result(result)
+            return result
+
+        def done(status, payload):
+            self._update_busy = False
+            try:
+                self._update_button.configure(state="normal")
+            except Exception:
+                pass
+            if status == "error":
+                self._store_update_result(
+                    update_check.error_result(APP_VERSION, str(payload)))
+            self._render_update_section()
+
+        self._run_async(work, done)
+
+    def _on_update_result(self, busy=False):
+        """应用层完成检查后刷新本页；自动检查也会走到这里"""
+        self._update_busy = bool(busy)
+        try:
+            self._update_button.configure(state="disabled" if busy else "normal")
+        except Exception:
+            pass
+        if busy:
+            self._update_primary_var.set("正在检查更新…")
+            self._update_detail_var.set("正在查询官方仓库的最新稳定版本。")
+            self._update_meta_var.set("")
+            self._update_status_var.set("")
+            try:
+                self._update_primary_label.configure(
+                    foreground=COLORS["text_secondary"])
+            except Exception:
+                pass
+            return
+        self._render_update_section()
+
+    def _render_update_section(self):
+        """按最近一次检查结果刷新关于页状态区（不发起网络请求）"""
+        try:
+            self._update_status_label.configure(
+                foreground=COLORS["text_secondary"])
+        except Exception:
+            pass
+        snapshot = self._stored_install_state()
+        if snapshot is not None and snapshot.phase in (
+                update_install.PHASE_DOWNLOADING,
+                update_install.PHASE_COUNTDOWN,
+                update_install.PHASE_RESTARTING):
+            self._render_install_state(snapshot)
+            return
+        result = self._stored_update_result()
+        if result is None:
+            self._update_primary_var.set("尚未检查更新")
+            self._update_detail_var.set(
+                "点击“检查更新”查询官方仓库的最新稳定版本。")
+            self._update_meta_var.set("")
+            self._update_status_var.set("")
+            self._update_primary_label.configure(
+                foreground=COLORS["text_primary"])
+            self._render_update_actions(None)
+            return
+
+        detail = []
+        color = COLORS["text_primary"]
+        if result.available:
+            title = "发现新版本 " + (result.latest_version or "")
+            detail.append("当前版本 " + result.current_version
+                          + "  →  最新版本 " + (result.latest_version or ""))
+            if result.summary:
+                detail.append(result.summary)
+            color = COLORS["primary"]
+        elif result.status == update_check.STATUS_UP_TO_DATE:
+            title = "已是最新版本 " + result.current_version
+            detail.append("当前版本 " + result.current_version)
+            color = COLORS["online"]
+        elif result.status == update_check.STATUS_NOT_UPDATABLE:
+            title = "暂不可更新"
+            detail.append(result.message)
+            color = COLORS["warning"]
+        else:
+            title = "检查更新失败"
+            detail.append(result.message or "请稍后重试")
+            color = COLORS["offline"]
+        self._update_primary_var.set(title)
+        self._update_detail_var.set(chr(10).join(detail))
+        self._update_meta_var.set("最近检查：" + result.checked_at)
+        self._update_primary_label.configure(foreground=color)
+        self._render_update_actions(result)
+        if snapshot is not None and snapshot.phase == update_install.PHASE_FAILED:
+            self._update_status_var.set(
+                snapshot.error or "更新失败，当前版本保持不变。")
+            try:
+                self._update_status_label.configure(
+                    foreground=COLORS["offline"])
+            except Exception:
+                pass
+        elif (snapshot is not None
+              and snapshot.phase == update_install.PHASE_CANCELLED):
+            self._update_status_var.set("已取消更新，当前版本保持不变。")
+        else:
+            self._update_status_var.set(self._update_decision_text(result))
+
+    def _render_install_state(self, snapshot):
+        """下载 / 倒计时 / 重启阶段覆盖关于页状态区"""
+        detail = []
+        version = snapshot.version or "新版本"
+        if snapshot.phase == update_install.PHASE_DOWNLOADING:
+            title = "正在下载更新 " + version
+            if snapshot.total > 0:
+                percent = int(round(snapshot.ratio * 100))
+                detail.append("已下载 " + _format_bytes(snapshot.downloaded)
+                              + " / " + _format_bytes(snapshot.total)
+                              + "（" + str(percent) + "%）")
+            else:
+                detail.append("正在下载更新文件与 SHA256SUMS.txt…")
+            status = "下载完成后会自动校验 SHA256，期间应用可继续使用。"
+            color = COLORS["primary"]
+        elif snapshot.phase == update_install.PHASE_COUNTDOWN:
+            seconds = int(snapshot.remaining + 0.999)
+            if seconds < 1:
+                seconds = 1
+            title = "更新已就绪，即将重启"
+            detail.append("将在 " + str(seconds) + " 秒后退出并安装 "
+                          + version + "。")
+            status = "点击“取消更新”可保持当前版本，不替换也不重启。"
+            color = COLORS["primary"]
+        else:
+            title = "正在重启以完成更新"
+            detail.append("应用退出后由临时助手备份并替换程序，然后启动新版。")
+            status = ""
+            color = COLORS["primary"]
+        self._update_primary_var.set(title)
+        self._update_detail_var.set(chr(10).join(detail))
+        self._update_meta_var.set("")
+        self._update_primary_label.configure(foreground=color)
+        self._update_status_var.set(status)
+        self._render_update_actions(None, install_phase=snapshot.phase)
+
+    def _stored_install_state(self):
+        if self.app is not None and hasattr(self.app, "update_install_snapshot"):
+            return self.app.update_install_snapshot()
+        return None
+
+    def _render_update_actions(self, result, install_phase=None):
+        if not hasattr(self, "_update_actions"):
+            return
+        sp_sm = theme_mod.SPACING_SCALE[1]
+        for button in (self._update_install_button,
+                       self._update_defer_button,
+                       self._update_skip_button,
+                       self._update_cancel_button):
+            button.pack_forget()
+        if install_phase in (update_install.PHASE_DOWNLOADING,
+                             update_install.PHASE_COUNTDOWN):
+            self._update_cancel_button.pack(side=tk.LEFT)
+            return
+        if install_phase == update_install.PHASE_RESTARTING:
+            return
+        if result is None or not result.available:
+            return
+        self._update_install_button.pack(side=tk.LEFT)
+        self._update_defer_button.pack(side=tk.LEFT, padx=(sp_sm, 0))
+        self._update_skip_button.pack(side=tk.LEFT, padx=(sp_sm, 0))
+
+    def _update_decision_text(self, result):
+        if self.app is None or not hasattr(self.app, "update_prompt_decision"):
+            return ""
+        decision = self.app.update_prompt_decision(result)
+        if decision == update_prompt.PROMPT_SNOOZED:
+            return "已设置为稍后提醒，24 小时后会再次提示。"
+        if decision == update_prompt.PROMPT_SKIPPED:
+            return ("已跳过 " + (result.latest_version or "此版本")
+                    + "，出现更高版本时会再次提示。")
+        return ""
+
+    def _install_update(self):
+        result = self._stored_update_result()
+        if self.app is not None and hasattr(self.app, "start_update_install"):
+            status, message = self.app.start_update_install(result)
+        else:
+            status = update_prompt.INSTALL_NOT_WIRED
+            message = "更新执行器尚未接入：本版本只检查更新，不会下载或替换程序。"
+        if status == update_prompt.INSTALL_STARTED:
+            self._render_update_section()
+            return
+        self._update_status_var.set(message)
+        color = (COLORS["primary"] if status == update_prompt.INSTALL_STARTED
+                 else COLORS["warning"])
+        try:
+            self._update_status_label.configure(foreground=color)
+        except Exception:
+            pass
+
+    def _cancel_update(self):
+        if self.app is not None and hasattr(self.app, "cancel_update_install"):
+            self.app.cancel_update_install()
+        self._render_update_section()
+
+    def _defer_update(self):
+        if self.app is not None and hasattr(self.app, "defer_update"):
+            self.app.defer_update(self._stored_update_result())
+        self._render_update_section()
+
+    def _skip_update(self):
+        result = self._stored_update_result()
+        if (self.app is not None and result is not None
+                and result.latest_version):
+            self.app.skip_update_version(result.latest_version)
+        self._render_update_section()
 
     def _password_row(self, parent, label, var):
         from tkinter import ttk
@@ -1815,6 +2227,8 @@ class SettingsDialog:
         self._card_name_size_var.set("normal")
         for var in self._card_field_vars.values():
             var.set(True)
+        for field, default in config.DEFAULT_JENKINS_CARD_FIELDS.items():
+            self._jenkins_card_field_vars[field].set(default)
         self._table_row_height_var.set("normal")
         self._table_striped_var.set(True)
         self._notify_style_var.set(notifier_mod.STYLE_DEFAULT)
@@ -1892,12 +2306,17 @@ class SettingsDialog:
         def done(status, payload):
             if status == "error":
                 self._set_conn_status(SOURCE_NACOS, False, str(payload))
-            elif payload:
-                self._set_conn_status(SOURCE_NACOS, True, "")
-            else:
-                self._set_conn_status(SOURCE_NACOS, False, "登录失败，请检查配置")
+                return
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                message = (payload or {}).get("message") if isinstance(payload, dict) else ""
+                self._set_conn_status(
+                    SOURCE_NACOS, False, message or "登录失败，请检查配置")
+                return
+            count = int(payload.get("count") or 0)
+            message = ("，共发现 " + str(count) + " 个服务") if count else "，当前命名空间没有服务"
+            self._set_conn_status(SOURCE_NACOS, True, message)
 
-        self._run_async(client.login, done)
+        self._run_async(client.test_connection, done)
 
     def _test_jenkins_connection(self):
         url = self.jenkins_url_var.get().strip()
@@ -2034,6 +2453,8 @@ class SettingsDialog:
             "card_name_size": self._card_name_size_var.get(),
             "card_fields": {field: bool(var.get())
                             for field, var in self._card_field_vars.items()},
+            "jenkins_card_fields": {field: bool(var.get())
+                                    for field, var in self._jenkins_card_field_vars.items()},
             "table_row_height": self._table_row_height_var.get(),
             "table_striped": bool(self._table_striped_var.get()),
             "shortcuts": {action: _normalize_shortcut(var.get())
@@ -3192,6 +3613,20 @@ class TrayNotifyApp:
         self._menu_service_name = None
         self._last_pin_click = None
         self._poll_in_progress = False
+        self.update_check_result = None
+        self.update_install_state = None
+        self._install_manager = None
+        self._install_poll_job = None
+        self._install_notified_phase = ""
+        self._updating = False
+        self._update_controller = update_prompt.UpdateController(
+            store=update_prompt.UpdateStateStore(config.UPDATE_STATE_FILE),
+            current_version=APP_VERSION)
+        self._update_controller.set_installer(self._start_update_install)
+        self._update_check_job = None
+        self._update_remind_job = None
+        self._last_update_prompt_version = ""
+        self._last_update_prompt_at = 0.0
         self._dialogs = {}
         self._theme_job = None
         self._shortcut_sequences = []
@@ -3201,6 +3636,14 @@ class TrayNotifyApp:
         self._hover_service = None
         self._hover_table_item = None
         self._cards_compact = False
+        self._jenkins_cards_canvas = None
+        self._jenkins_cards_frame = None
+        self._jenkins_cards_window = None
+        self._jenkins_card_states = {}
+        self._jenkins_card_order = []
+        self._jenkins_card_cols = 0
+        self._jenkins_cards_compact = False
+        self._jenkins_cards_empty = None
         self._quick_pending = set()
         self._pending_dots_job = None
         self._pending_dot_phase = 0
@@ -3727,10 +4170,328 @@ class TrayNotifyApp:
         self._last_menu_fingerprint = fingerprint
         self.tray.set_menu_items(items)
 
-    def _notify(self, title, body, level="info", url="", source=""):
+    def _notify(self, title, body, level="info", url="", source="",
+                clickable=False, on_dismiss=None):
         if self._notifier:
-            self._notifier.notify(title, body, level=level, url=url, source=source)
+            self._notifier.notify_batch([{
+                "title": title,
+                "body": body,
+                "level": level,
+                "url": url,
+                "source": source,
+                "clickable": clickable,
+                "on_dismiss": on_dismiss,
+                "time": time.time(),
+            }])
         self._refresh_popup_data()
+
+    # ---------- 自动更新 ----------
+
+    def _schedule_next_update_check(self, delay_ms=None):
+        if not self.root or self._update_controller is None:
+            return
+        if self._update_check_job is not None:
+            try:
+                self.root.after_cancel(self._update_check_job)
+            except Exception:
+                pass
+            self._update_check_job = None
+        if delay_ms is None:
+            remaining = self._update_controller.seconds_until_auto_check()
+            delay_ms = max(int(remaining * 1000), 1000)
+        try:
+            self._update_check_job = self.root.after(
+                int(delay_ms), self._maybe_auto_update_check)
+        except Exception:
+            self._update_check_job = None
+
+    def _maybe_auto_update_check(self):
+        self._update_check_job = None
+        if (not self.running or self.root is None
+                or self._update_controller is None):
+            return
+        if not self._update_controller.auto_check_due():
+            self._schedule_next_update_check()
+            return
+        if not self.start_update_check(manual=False):
+            # 已有手动检查在跑，稍后重试，避免自动节奏丢失
+            self._schedule_next_update_check(60 * 1000)
+
+    def start_update_check(self, manual=False):
+        """手动与自动共用的异步检查入口，同一时刻最多一个任务"""
+        if self._update_controller is None:
+            return False
+        if not self._update_controller.begin_check():
+            return False
+        self._refresh_update_dialogs(busy=True)
+
+        def worker():
+            try:
+                result = update_check.check_for_update(APP_VERSION)
+            except Exception as exc:
+                result = update_check.error_result(APP_VERSION, str(exc))
+            try:
+                if self.root is not None:
+                    self.root.after(
+                        0, lambda: self._finish_update_check(result, manual))
+                else:
+                    self._update_controller.abort_check()
+            except Exception:
+                # 主线程已不可用：只清理检查标志，绝不从后台线程写状态/UI
+                self._update_controller.abort_check()
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _finish_update_check(self, result, manual):
+        if self._update_controller is None:
+            return
+        outcome = self._update_controller.finish_check(result)
+        self.update_check_result = result
+        self._refresh_update_dialogs()
+        if outcome.should_prompt and not manual:
+            self._show_update_prompt(result)
+        if not manual:
+            self._schedule_next_update_check(
+                update_prompt.AUTO_CHECK_INTERVAL_SECONDS * 1000)
+
+    def _refresh_update_dialogs(self, busy=False):
+        entry = self._dialogs.get("settings")
+        if not entry:
+            return
+        dialog = entry.get("dialog")
+        window = entry.get("window")
+        if dialog is None or window is None:
+            return
+        try:
+            if window.winfo_exists():
+                dialog._on_update_result(busy=busy)
+        except Exception:
+            pass
+
+    def _show_update_prompt(self, result):
+        latest = result.latest_version or ""
+        now = time.time()
+        # 提醒与自动检查可能在同一秒内先后完成，同一版本只提示一次
+        if (latest and latest == self._last_update_prompt_version
+                and now - self._last_update_prompt_at
+                < UPDATE_PROMPT_DEDUPE_SECONDS):
+            return
+        self._last_update_prompt_version = latest
+        self._last_update_prompt_at = now
+        lines = ["当前版本：" + result.current_version,
+                 "最新版本：" + latest]
+        if result.summary:
+            lines.append(result.summary)
+        lines.append("点击通知打开“关于”页，可立即更新、稍后提醒或跳过此版本。")
+        self._notify("发现新版本 " + latest, chr(10).join(lines), "info",
+                     source=SOURCE_UPDATE, clickable=True,
+                     on_dismiss=self._on_update_prompt_dismissed)
+
+    def _on_update_prompt_dismissed(self, event=None):
+        if self._update_controller is None:
+            return
+        self._update_controller.dismiss_prompt()
+        self._schedule_update_reminder()
+        self._refresh_update_dialogs()
+
+    def _schedule_update_reminder(self):
+        """按持久化的稍后截止时间排程；重启后也能继续生效"""
+        if self._update_remind_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_remind_job)
+            except Exception:
+                pass
+            self._update_remind_job = None
+        if not self.root or self._update_controller is None:
+            return
+        snooze_until = self._update_controller.state.snooze_until
+        if snooze_until <= 0:
+            return
+        remaining = snooze_until - self._update_controller.now()
+        try:
+            self._update_remind_job = self.root.after(
+                int(max(remaining, 0.0) * 1000), self._remind_snoozed_update)
+        except Exception:
+            self._update_remind_job = None
+
+    def _remind_snoozed_update(self):
+        self._update_remind_job = None
+        if not self.running or self._update_controller is None:
+            return
+        if self._update_controller.checking:
+            # 在途检查结束后会按同一决策提示，避免数秒内重复
+            return
+        result = self.update_check_result
+        if result is None or not result.available:
+            # 重启后缓存丢失或只剩失败结果：到期时补查一次，
+            # 不受上次成功 24 小时限制
+            self.start_update_check(manual=False)
+            return
+        # 自动检查马上要跑时交给它提示，避免同一版本提示两次
+        if self._update_controller.auto_check_due():
+            return
+        decision = self._update_controller.prompt_decision(result)
+        if decision == update_prompt.PROMPT_ALLOWED:
+            self._show_update_prompt(result)
+
+    def _start_update_timers(self):
+        """启动时恢复自动检查与稍后提醒两条排程"""
+        self._schedule_next_update_check(UPDATE_CHECK_START_DELAY_MS)
+        self._schedule_update_reminder()
+
+    def _open_update_about(self):
+        self._show_settings(page=SettingsDialog.PAGE_ABOUT)
+
+    def start_update_install(self, result=None):
+        """“立即更新”入口：门禁通过后开始后台下载与校验"""
+        if self._update_controller is None:
+            return update_prompt.INSTALL_UNAVAILABLE, "更新控制器未初始化。"
+        return self._update_controller.request_install(result)
+
+    def _start_update_install(self, result):
+        """安装器回调：创建会话并立即返回，下载在后台线程进行"""
+        if self._install_manager is not None:
+            state = self._install_manager.snapshot()
+            if state.active:
+                raise RuntimeError("已有更新正在下载或等待重启。")
+        manager = update_install.UpdateInstallManager(
+            result,
+            current_exe=update_install.current_executable(),
+            error_file=str(config.UPDATE_ERROR_FILE),
+            process_id=os.getpid())
+        ok, message = manager.start()
+        if not ok:
+            self.update_install_state = manager.snapshot()
+            raise RuntimeError(message)
+        self._install_manager = manager
+        self.update_install_state = manager.snapshot()
+        self._install_notified_phase = ""
+        self._schedule_install_poll(0)
+        self._refresh_update_dialogs()
+        return message
+
+    def _schedule_install_poll(self, delay_ms=300):
+        if not self.root or not self.running:
+            return
+        if self._install_poll_job is not None:
+            try:
+                self.root.after_cancel(self._install_poll_job)
+            except Exception:
+                pass
+            self._install_poll_job = None
+        try:
+            self._install_poll_job = self.root.after(
+                int(delay_ms), self._poll_update_install)
+        except Exception:
+            self._install_poll_job = None
+
+    def _poll_update_install(self):
+        self._install_poll_job = None
+        if (not self.running or self.root is None
+                or self._install_manager is None):
+            return
+        snapshot = self._install_manager.poll()
+        self.update_install_state = snapshot
+        if snapshot.phase == update_install.PHASE_COUNTDOWN:
+            if self._install_notified_phase != snapshot.phase:
+                self._install_notified_phase = snapshot.phase
+                self._notify(
+                    "更新已下载并通过校验",
+                    "将在 " + str(update_install.COUNTDOWN_SECONDS)
+                    + " 秒后退出并安装 " + (snapshot.version or "新版本")
+                    + "，可在“关于”页取消。",
+                    "info", source=SOURCE_UPDATE, clickable=True)
+        elif snapshot.phase == update_install.PHASE_FAILED:
+            if self._install_notified_phase != snapshot.phase:
+                self._install_notified_phase = snapshot.phase
+                self._notify("更新失败",
+                             snapshot.error or "下载或校验更新时发生错误。",
+                             "error", source=SOURCE_UPDATE)
+        elif snapshot.phase == update_install.PHASE_CANCELLED:
+            if self._install_notified_phase != snapshot.phase:
+                self._install_notified_phase = snapshot.phase
+                self._notify("已取消更新", "当前版本保持不变。", "info",
+                             source=SOURCE_UPDATE)
+        self._refresh_update_dialogs()
+        if snapshot.phase == update_install.PHASE_COUNTDOWN:
+            if self._install_manager.countdown_expired():
+                self._finish_update_install()
+                return
+        if snapshot.phase in (update_install.PHASE_DOWNLOADING,
+                              update_install.PHASE_COUNTDOWN):
+            self._schedule_install_poll(300)
+
+    def _finish_update_install(self):
+        """倒计时结束：启动隐藏助手，然后正常退出主程序"""
+        manager = self._install_manager
+        if manager is None:
+            return
+        ok, message = manager.launch_replacement()
+        self.update_install_state = manager.snapshot()
+        self._refresh_update_dialogs()
+        if not ok:
+            self._notify("更新失败", message, "error", source=SOURCE_UPDATE)
+            return
+        self._updating = True
+        self._notify(
+            "正在更新",
+            "应用即将退出，由临时助手替换程序并重新启动新版。",
+            "info", source=SOURCE_UPDATE)
+        if self.root is not None:
+            self.root.after(500, self.quit)
+        else:
+            self.quit()
+
+    def cancel_update_install(self):
+        if self._install_manager is None:
+            return False
+        cancelled = self._install_manager.cancel()
+        self.update_install_state = self._install_manager.snapshot()
+        self._refresh_update_dialogs()
+        return cancelled
+
+    def update_install_snapshot(self):
+        if self._install_manager is None:
+            return self.update_install_state
+        return self._install_manager.snapshot()
+
+    def _report_failed_update(self):
+        """旧版重新启动后读取助手留下的失败原因，通知一次并删除"""
+        try:
+            error = update_install.consume_install_error(
+                str(config.UPDATE_ERROR_FILE))
+        except Exception:
+            return
+        if not error:
+            return
+        message = error.get("message") or "更新助手未能完成替换。"
+        self._notify(
+            "更新失败，已恢复旧版本",
+            "更新没有完成，当前版本仍可正常使用。原因：" + message,
+            "error", source=SOURCE_UPDATE)
+
+    def defer_update(self, result=None):
+        if self._update_controller is not None:
+            self._update_controller.snooze()
+            self._schedule_update_reminder()
+        self._refresh_update_dialogs()
+
+    def skip_update_version(self, version):
+        if self._update_controller is not None:
+            self._update_controller.skip(version)
+        if self._update_remind_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_remind_job)
+            except Exception:
+                pass
+            self._update_remind_job = None
+        self._refresh_update_dialogs()
+
+    def update_prompt_decision(self, result):
+        if self._update_controller is None:
+            return update_prompt.PROMPT_NONE
+        return self._update_controller.prompt_decision(result)
 
     def _take_offline(self, service):
         if not self._ensure_login():
@@ -3919,7 +4680,12 @@ class TrayNotifyApp:
         if not self.root:
             return
         if self._source == SOURCE_JENKINS:
-            self._update_jenkins_table()
+            search_text = getattr(self, "_search_var", None)
+            search_lower = search_text.get().strip().lower() if search_text else ""
+            if self._view_mode == "card":
+                self._update_jenkins_cards(search_lower)
+            else:
+                self._update_jenkins_table()
             return
         if self._view_mode == "card":
             if not self._cards_canvas:
@@ -4376,9 +5142,11 @@ class TrayNotifyApp:
         from tkinter import ttk
         container = ttk.Frame(self._list_frame)
         self._jenkins_container = container
-        self._jenkins_tree = None
-        self._jenkins_rows = {}
-        self._build_jenkins_table(container)
+        self._reset_jenkins_view_state()
+        if self._view_mode == "card":
+            self._build_jenkins_card_view(container)
+        else:
+            self._build_jenkins_table(container)
 
     def _build_jenkins_table(self, parent=None):
         import tkinter as tk
@@ -4417,6 +5185,301 @@ class TrayNotifyApp:
         tree.bind("<Button-3>", self._on_jenkins_context_menu)
         self._jenkins_tree = tree
         self._update_jenkins_table()
+
+    def _reset_jenkins_view_state(self):
+        self._jenkins_tree = None
+        self._jenkins_rows = {}
+        self._jenkins_cards_canvas = None
+        self._jenkins_cards_frame = None
+        self._jenkins_cards_window = None
+        self._jenkins_card_states = {}
+        self._jenkins_card_order = []
+        self._jenkins_card_cols = 0
+        self._jenkins_cards_compact = False
+        self._jenkins_cards_empty = None
+
+    def _jenkins_card_fields(self):
+        fields = dict(config.DEFAULT_JENKINS_CARD_FIELDS)
+        stored = self.cfg.get("jenkins_card_fields")
+        if isinstance(stored, dict):
+            for key in fields:
+                fields[key] = bool(stored.get(key, fields[key]))
+        return fields
+
+    def _build_jenkins_card_view(self, parent=None):
+        import tkinter as tk
+        list_frame = parent or self._list_frame
+        sp_sm = theme_mod.SPACING_SCALE[1]
+        canvas = tk.Canvas(list_frame, bg=COLORS["bg_main"], highlightthickness=0, bd=0,
+                           yscrollincrement=20)
+        scrollbar = ThinScrollbar(list_frame, canvas)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), pady=(4, 0))
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        inner = tk.Frame(canvas, bg=COLORS["bg_main"])
+        window_id = canvas.create_window((0, 0), window=inner, anchor=tk.NW)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", self._on_jenkins_cards_resize)
+        self._jenkins_cards_canvas = canvas
+        self._jenkins_cards_window = window_id
+        self._jenkins_cards_frame = inner
+        empty = tk.Frame(inner, bg=COLORS["bg_main"])
+        empty.grid(row=0, column=0, columnspan=3, pady=24)
+        empty_label = tk.Label(empty, text="", bg=COLORS["bg_main"],
+                               fg=COLORS["text_secondary"], font=theme_mod.font("body"))
+        empty_label.pack()
+        empty_refresh = tk.Label(empty, text="刷新", bg=COLORS["bg_main"],
+                                 fg=COLORS["primary"],
+                                 font=theme_mod.font("secondary", True), cursor="hand2")
+        empty_refresh.pack(pady=(sp_sm, 0))
+        empty_refresh.bind("<Button-1>", lambda e: self._on_refresh_click())
+        self._jenkins_cards_empty = {"frame": empty, "label": empty_label,
+                                     "refresh": empty_refresh}
+        self._update_jenkins_cards()
+
+    def _on_jenkins_cards_resize(self, event):
+        if not self._jenkins_cards_canvas or not self._jenkins_cards_window:
+            return
+        try:
+            self._jenkins_cards_canvas.itemconfigure(self._jenkins_cards_window, width=event.width)
+            min_width = self._card_min_width()
+            fit = max(1, event.width // min_width)
+            setting = self.cfg.get("card_columns", "auto")
+            if setting == "auto":
+                cols = min(3, fit)
+            else:
+                try:
+                    cols = int(setting)
+                except (TypeError, ValueError):
+                    cols = 1
+                cols = max(1, min(3, cols))
+            compact = (event.width // max(1, cols)) < 340
+            changed = cols != self._jenkins_card_cols or compact != self._jenkins_cards_compact
+            self._jenkins_card_cols = cols
+            self._jenkins_cards_compact = compact
+            if changed:
+                self._layout_jenkins_cards()
+                self._update_window()
+        except Exception:
+            pass
+
+    def _layout_jenkins_cards(self):
+        if not self._jenkins_cards_frame:
+            return
+        cols = max(1, self._jenkins_card_cols)
+        for c in range(3):
+            self._jenkins_cards_frame.grid_columnconfigure(
+                c, weight=1 if c < cols else 0,
+                uniform="jcards" if c < cols else "")
+        for idx, name in enumerate(self._jenkins_card_order):
+            state = self._jenkins_card_states.get(name)
+            if state:
+                state["frame"].grid(row=idx // cols, column=idx % cols,
+                                    sticky="nsew", padx=6, pady=6)
+
+    def _jenkins_card_display_name(self, job, fields=None):
+        if fields is None:
+            fields = self._jenkins_card_fields()
+        name = str(job.get("name") or "")
+        alias = (self.notes.get("jenkins") or {}).get(name, "")
+        leaf = name.rsplit("/", 1)[-1]
+        if fields.get("note"):
+            display = alias or leaf
+        else:
+            display = leaf
+        if fields.get("dnd") and name in (self.dnd.get("jenkins") or {}):
+            display = "[勿扰] " + display
+        return display
+
+    def _jenkins_card_parent(self, job):
+        name = str(job.get("name") or "")
+        return name.rsplit("/", 1)[0] if "/" in name else ""
+
+    def _jenkins_card_detail_lines(self, job, fields=None, compact=False):
+        if fields is None:
+            fields = self._jenkins_card_fields()
+        number = job.get("number") or 0
+        timestamp = job.get("timestamp") or 0
+        duration = job.get("duration") or 0
+        first = []
+        if fields.get("build") and number:
+            first.append("#" + str(number))
+        branch = job.get("branch")
+        if fields.get("branch") and branch and branch != "-":
+            first.append(str(branch))
+        second = []
+        if not compact:
+            if fields.get("start") and timestamp:
+                second.append(format_timestamp(timestamp))
+            if fields.get("end") and timestamp and not job.get("building"):
+                second.append(format_timestamp(timestamp + duration) if duration
+                               else format_timestamp(timestamp))
+            if (fields.get("duration") and timestamp
+                    and not job.get("building") and duration):
+                second.append(format_duration(duration))
+        return ["  ·  ".join(first), "  ·  ".join(second)]
+
+    def _ensure_jenkins_card(self, job_name):
+        import tkinter as tk
+        state = self._jenkins_card_states.get(job_name)
+        if state:
+            return state
+        card = tk.Frame(self._jenkins_cards_frame, bg=COLORS["bg_card"],
+                        highlightbackground=COLORS["separator"], highlightthickness=1)
+        head = tk.Frame(card, bg=COLORS["bg_card"])
+        head.pack(fill=tk.X, padx=10, pady=(8, 0))
+        dot = tk.Label(head, text="●", bg=COLORS["bg_card"],
+                       font=("Microsoft YaHei UI", 8), width=2)
+        dot.pack(side=tk.LEFT)
+        title = tk.Label(head, text="", bg=COLORS["bg_card"], fg=COLORS["text_primary"],
+                         font=("Microsoft YaHei UI", self._card_name_size(), "bold"),
+                         anchor=tk.W, justify=tk.LEFT, wraplength=300)
+        title.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        sub = tk.Label(card, text="", bg=COLORS["bg_card"], fg=COLORS["text_secondary"],
+                       font=("Microsoft YaHei UI", 8), anchor=tk.W,
+                       justify=tk.LEFT, wraplength=300)
+        sub.pack(fill=tk.X, padx=10, pady=(0, 4))
+        line = tk.Frame(card, bg=COLORS["separator"], height=1)
+        line.pack(fill=tk.X, padx=10)
+        rows = tk.Frame(card, bg=COLORS["bg_card"])
+        rows.pack(fill=tk.X, padx=10, pady=(4, 8))
+        detail1 = tk.Label(rows, text="", bg=COLORS["bg_card"],
+                           fg=COLORS["text_secondary"],
+                           font=("Microsoft YaHei UI", 8), anchor=tk.W,
+                           justify=tk.LEFT)
+        detail1.grid(row=0, column=0, sticky=tk.W)
+        detail2 = tk.Label(rows, text="", bg=COLORS["bg_card"],
+                           fg=COLORS["text_secondary"],
+                           font=("Microsoft YaHei UI", 8), anchor=tk.W,
+                           justify=tk.LEFT)
+        detail2.grid(row=1, column=0, sticky=tk.W)
+        state = {"frame": card, "dot": dot, "title": title, "sub": sub,
+                 "line": line, "rows": rows, "detail1": detail1,
+                 "detail2": detail2, "job": None,
+                 "sub_visible": True, "detail1_visible": True,
+                 "detail2_visible": True}
+        self._jenkins_card_states[job_name] = state
+        for w in (card, head, dot, title, sub, line, rows, detail1, detail2):
+            w.bind("<Button-1>",
+                   lambda e, s=state: self._open_jenkins_build(s["job"]))
+            w.bind("<Button-3>",
+                   lambda e, s=state: self._show_jenkins_card_menu(e, s["job"]))
+            self._bind_card_border_hover(w, card)
+        return state
+
+    def _set_jenkins_card_subtitle(self, state, text):
+        state["sub"].configure(text=text)
+        visible = bool(text)
+        if visible == state.get("sub_visible", False):
+            return
+        if visible:
+            state["sub"].pack(fill=tk.X, padx=10, pady=(0, 4), before=state["line"])
+        else:
+            state["sub"].pack_forget()
+        state["sub_visible"] = visible
+
+    def _set_jenkins_card_detail(self, state, key, row, text):
+        label = state[key]
+        label.configure(text=text)
+        visible = bool(text)
+        visible_key = key + "_visible"
+        if visible == state.get(visible_key, False):
+            return
+        if visible:
+            label.grid(row=row, column=0, sticky=tk.W)
+        else:
+            label.grid_remove()
+        state[visible_key] = visible
+
+    def _update_jenkins_card(self, state, job, fields=None):
+        if fields is None:
+            fields = self._jenkins_card_fields()
+        if job.get("building"):
+            color = COLORS["warning"]
+        elif job.get("success"):
+            color = COLORS["online"]
+        elif job.get("failure"):
+            color = COLORS["offline"]
+        else:
+            color = COLORS["text_secondary"]
+        name = str(job.get("name") or "")
+        if name in (self.dnd.get("jenkins") or {}):
+            color = COLORS["text_secondary"]
+        state["job"] = job
+        state["dot"].configure(fg=color)
+        state["title"].configure(
+            text=self._jenkins_card_display_name(job, fields), fg=color)
+        self._set_jenkins_card_subtitle(state, self._jenkins_card_parent(job))
+        lines = self._jenkins_card_detail_lines(
+            job, fields, bool(self._jenkins_cards_compact))
+        self._set_jenkins_card_detail(state, "detail1", 0, lines[0])
+        self._set_jenkins_card_detail(state, "detail2", 1, lines[1])
+
+    def _jenkins_card_jobs(self, search_lower):
+        jobs = []
+        showing = 0
+        for job in self.jenkins_jobs:
+            name = str(job.get("name") or "")
+            alias = (self.notes.get("jenkins") or {}).get(name, "")
+            project = str(job.get("project") or "").strip()
+            branch = str(job.get("branch") or "").strip()
+            haystack = " ".join([name, alias, project, branch]).lower()
+            if search_lower and search_lower not in haystack:
+                continue
+            jobs.append(job)
+            showing += 1
+        return jobs, showing
+
+    def _update_jenkins_cards(self, search_lower=""):
+        if not self._jenkins_cards_frame:
+            return
+        jobs, showing = self._jenkins_card_jobs(search_lower)
+        configured = bool(self.jenkins_cfg.get("url"))
+        empty = self._jenkins_cards_empty
+        if empty:
+            if not configured:
+                text = "Jenkins 未配置，请在设置 → 通知源 → Jenkins 中填写连接"
+            elif self._jenkins_status.get("state") == "error":
+                text = "Jenkins 连接失败，点击刷新重试"
+            elif search_lower:
+                text = "没有匹配的任务"
+            else:
+                text = "暂无构建任务"
+            empty["label"].configure(text=text)
+            empty["refresh"].pack(pady=(theme_mod.SPACING_SCALE[1], 0))
+        names = []
+        for job in jobs:
+            key = str(job.get("name") or "")
+            names.append(key)
+            state = self._ensure_jenkins_card(key)
+            self._update_jenkins_card(state, job)
+        for key in list(self._jenkins_card_states):
+            if key not in names:
+                self._jenkins_card_states.pop(key)["frame"].destroy()
+        if names != self._jenkins_card_order or not self._jenkins_card_cols:
+            self._jenkins_card_order = names
+            self._layout_jenkins_cards()
+        if empty:
+            if names:
+                empty["frame"].grid_remove()
+            else:
+                empty["frame"].grid()
+        self._render_jenkins_status(showing, search_lower)
+
+    def _show_jenkins_card_menu(self, event, job):
+        if not job:
+            return
+        muted = job.get("name") in (self.dnd.get("jenkins") or {})
+        items = [
+            ("打开构建", lambda: self._open_jenkins_build(job), True),
+            ("最近提交历史", lambda: self._show_commit_history(job), True),
+            ("取消免打扰" if muted else "免打扰",
+             lambda: self._toggle_jenkins_dnd(job.get("name")), True),
+            ("管理备注...", lambda: self._show_settings(
+                page=SettingsDialog.PAGE_JENKINS_NOTES), True),
+            ("刷新", self._on_refresh_click, True),
+        ]
+        self._open_items_menu(items, event.x_root, event.y_root)
 
     def _update_jenkins_table(self):
         tree = self._jenkins_tree
@@ -4480,39 +5543,42 @@ class TrayNotifyApp:
             for name in selected:
                 if name in alive:
                     tree.selection_set(name)
-            failures = sum(1 for job in self.jenkins_jobs if job.get("failure"))
-            configured = bool(self.jenkins_cfg.get("url"))
-            if self._status_var:
-                if not configured:
-                    text = "Jenkins 未配置，请在设置 → 通知源 → Jenkins 中填写连接"
-                else:
-                    text = "共 " + str(len(self.jenkins_jobs)) + " 个任务，" + str(failures) + " 个失败"
-                    if search_lower and showing != len(self.jenkins_jobs):
-                        text += "（显示 " + str(showing) + " 个）"
-                    if self._jenkins_status.get("state") == "error":
-                        text += " · 连接异常"
-                    elif self._jenkins_status.get("polled_at"):
-                        text += " · 更新于 " + self._jenkins_status["polled_at"][-8:]
-                self._status_var.set(text)
-            if configured:
-                self._render_status_metrics([(str(len(self.jenkins_jobs)), "任务"),
-                                             (str(failures), "失败")])
-            else:
-                self._render_status_metrics([])
-            if hasattr(self, "_status_dot"):
-                if not configured:
-                    self._status_dot.configure(fg=COLORS["text_secondary"])
-                elif self._jenkins_status.get("state") == "error":
-                    self._status_dot.configure(fg=COLORS["warning"])
-                elif failures:
-                    self._status_dot.configure(fg=COLORS["offline"])
-                elif self.jenkins_jobs:
-                    self._status_dot.configure(fg=COLORS["online"])
-                else:
-                    self._status_dot.configure(fg=COLORS["text_secondary"])
-            self._sync_jenkins_dots()
+            self._render_jenkins_status(showing, search_lower)
         except Exception as exc:
             print("Update jenkins table error: " + str(exc))
+
+    def _render_jenkins_status(self, showing=0, search_lower=""):
+        failures = sum(1 for job in self.jenkins_jobs if job.get("failure"))
+        configured = bool(self.jenkins_cfg.get("url"))
+        if self._status_var:
+            if not configured:
+                text = "Jenkins 未配置，请在设置 → 通知源 → Jenkins 中填写连接"
+            else:
+                text = "共 " + str(len(self.jenkins_jobs)) + " 个任务，" + str(failures) + " 个失败"
+                if search_lower and showing != len(self.jenkins_jobs):
+                    text += "（显示 " + str(showing) + " 个）"
+                if self._jenkins_status.get("state") == "error":
+                    text += " · 连接异常"
+                elif self._jenkins_status.get("polled_at"):
+                    text += " · 更新于 " + self._jenkins_status["polled_at"][-8:]
+            self._status_var.set(text)
+        if configured:
+            self._render_status_metrics([(str(len(self.jenkins_jobs)), "任务"),
+                                         (str(failures), "失败")])
+        else:
+            self._render_status_metrics([])
+        if hasattr(self, "_status_dot"):
+            if not configured:
+                self._status_dot.configure(fg=COLORS["text_secondary"])
+            elif self._jenkins_status.get("state") == "error":
+                self._status_dot.configure(fg=COLORS["warning"])
+            elif failures:
+                self._status_dot.configure(fg=COLORS["offline"])
+            elif self.jenkins_jobs:
+                self._status_dot.configure(fg=COLORS["online"])
+            else:
+                self._status_dot.configure(fg=COLORS["text_secondary"])
+        self._sync_jenkins_dots()
 
     def _sync_jenkins_dots(self):
         """有构建中任务时启动省略号动画，否则停表"""
@@ -4571,6 +5637,8 @@ class TrayNotifyApp:
             self._open_jenkins_build(job)
 
     def _open_jenkins_build(self, job):
+        if not job:
+            return
         url = job.get("url") or ""
         if url:
             webbrowser.open(url)
@@ -4685,6 +5753,9 @@ class TrayNotifyApp:
 
     def _on_notification_click(self, event):
         source = event.get("source")
+        if source == SOURCE_UPDATE:
+            self._open_update_about()
+            return
         url = event.get("url") or ""
         if url:
             webbrowser.open(url)
@@ -5500,11 +6571,16 @@ class TrayNotifyApp:
                 self._bring_online(svc)
 
     def _on_cards_wheel(self, event):
-        if self._source != SOURCE_NACOS:
+        if self._source == SOURCE_NACOS:
+            if self._view_mode != "card" or not self._cards_canvas:
+                return
+            canvas = self._cards_canvas
+        elif self._source == SOURCE_JENKINS:
+            if self._view_mode != "card" or not self._jenkins_cards_canvas:
+                return
+            canvas = self._jenkins_cards_canvas
+        else:
             return
-        if self._view_mode != "card" or not self._cards_canvas:
-            return
-        canvas = self._cards_canvas
         x, y = self.root.winfo_pointerxy()
         if not (canvas.winfo_rootx() <= x <= canvas.winfo_rootx() + canvas.winfo_width()
                 and canvas.winfo_rooty() <= y <= canvas.winfo_rooty() + canvas.winfo_height()):
@@ -5787,6 +6863,7 @@ class TrayNotifyApp:
             remote_emit=self._daozai.push,
             enabled_sources=self._enabled_sources_map,
         )
+        self._report_failed_update()
         nacos_ready = (self._source_enabled(SOURCE_NACOS)
                        and bool(self.nacos_cfg.get("ip")))
         jenkins_ready = (self._source_enabled(SOURCE_JENKINS)
@@ -5799,6 +6876,7 @@ class TrayNotifyApp:
             self._notify("提示", "请在设置中启用并配置至少一个通知源（Nacos 或 Jenkins）",
                          "info")
         self.root.after(2000, self._manual_refresh)
+        self._start_update_timers()
         self._schedule_poll()
         self._ensure_theme_poll()
         print(APP_NAME + " started")
@@ -5809,6 +6887,29 @@ class TrayNotifyApp:
     def quit(self):
         print(APP_NAME + " exiting...")
         self.running = False
+        if self._update_check_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_check_job)
+            except Exception:
+                pass
+            self._update_check_job = None
+        if self._update_remind_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._update_remind_job)
+            except Exception:
+                pass
+            self._update_remind_job = None
+        if self._install_poll_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._install_poll_job)
+            except Exception:
+                pass
+            self._install_poll_job = None
+        if self._install_manager is not None and not self._updating:
+            try:
+                self._install_manager.cancel()
+            except Exception:
+                pass
         if self._jenkins_monitor:
             self._jenkins_monitor.stop()
             self._jenkins_monitor = None

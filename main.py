@@ -231,7 +231,6 @@ JENKINS_CARD_FIELD_LABELS = [
     ("note", "备注名"),
     ("dnd", "免打扰标记"),
 ]
-JENKINS_UNGROUPED = "未分组"
 CHANGELOG = [
     ("v2.2.0", "TrayNotify_v2.2.0.exe", [
         "新增自动更新：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启，失败自动回滚",
@@ -5213,16 +5212,60 @@ class TrayNotifyApp:
                 state["frame"].grid(row=idx // cols, column=idx % cols,
                                     sticky="nsew", padx=6, pady=6)
 
-    def _ensure_jenkins_card(self, group):
+    def _jenkins_card_display_name(self, job, fields=None):
+        if fields is None:
+            fields = self._jenkins_card_fields()
+        name = str(job.get("name") or "")
+        alias = (self.notes.get("jenkins") or {}).get(name, "")
+        if fields.get("note"):
+            display = alias or name.rsplit("/", 1)[-1] or name
+        else:
+            display = name.rsplit("/", 1)[-1] or name
+        if fields.get("dnd") and name in (self.dnd.get("jenkins") or {}):
+            display = "[勿扰] " + display
+        return display
+
+    def _jenkins_card_parent(self, job):
+        name = str(job.get("name") or "")
+        return name.rsplit("/", 1)[0] if "/" in name else ""
+
+    def _jenkins_card_detail_lines(self, job, fields=None, compact=False):
+        if fields is None:
+            fields = self._jenkins_card_fields()
+        number = job.get("number") or 0
+        timestamp = job.get("timestamp") or 0
+        duration = job.get("duration") or 0
+        first = []
+        if fields.get("build") and number:
+            first.append("#" + str(number))
+        branch = job.get("branch")
+        if fields.get("branch") and branch and branch != "-":
+            first.append(str(branch))
+        second = []
+        if not compact:
+            if fields.get("start") and timestamp:
+                second.append(format_timestamp(timestamp))
+            if fields.get("end") and timestamp and not job.get("building"):
+                second.append(format_timestamp(timestamp + duration) if duration
+                               else format_timestamp(timestamp))
+            if (fields.get("duration") and timestamp
+                    and not job.get("building") and duration):
+                second.append(format_duration(duration))
+        return ["  ·  ".join(first), "  ·  ".join(second)]
+
+    def _ensure_jenkins_card(self, job_name):
         import tkinter as tk
-        state = self._jenkins_card_states.get(group)
+        state = self._jenkins_card_states.get(job_name)
         if state:
             return state
         card = tk.Frame(self._jenkins_cards_frame, bg=COLORS["bg_card"],
                         highlightbackground=COLORS["separator"], highlightthickness=1)
         head = tk.Frame(card, bg=COLORS["bg_card"])
         head.pack(fill=tk.X, padx=10, pady=(8, 0))
-        title = tk.Label(head, text=group, bg=COLORS["bg_card"], fg=COLORS["text_primary"],
+        dot = tk.Label(head, text="●", bg=COLORS["bg_card"],
+                       font=("Microsoft YaHei UI", 8), width=2)
+        dot.pack(side=tk.LEFT)
+        title = tk.Label(head, text="", bg=COLORS["bg_card"], fg=COLORS["text_primary"],
                          font=("Microsoft YaHei UI", self._card_name_size(), "bold"),
                          anchor=tk.W, justify=tk.LEFT, wraplength=300)
         title.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -5233,59 +5276,56 @@ class TrayNotifyApp:
         line = tk.Frame(card, bg=COLORS["separator"], height=1)
         line.pack(fill=tk.X, padx=10)
         rows = tk.Frame(card, bg=COLORS["bg_card"])
-        rows.pack(fill=tk.X, padx=2, pady=(2, 8))
-        state = {"frame": card, "title": title, "sub": sub, "line": line, "rows": rows,
-                 "rows_map": {}, "order": []}
-        self._jenkins_card_states[group] = state
-        for w in (card, head, title, sub, line, rows):
-            w.bind("<Button-3>", lambda e, g=group: self._show_jenkins_card_menu(e, g, None))
+        rows.pack(fill=tk.X, padx=10, pady=(4, 8))
+        detail1 = tk.Label(rows, text="", bg=COLORS["bg_card"],
+                           fg=COLORS["text_secondary"],
+                           font=("Microsoft YaHei UI", 8), anchor=tk.W,
+                           justify=tk.LEFT)
+        detail1.grid(row=0, column=0, sticky=tk.W)
+        detail2 = tk.Label(rows, text="", bg=COLORS["bg_card"],
+                           fg=COLORS["text_secondary"],
+                           font=("Microsoft YaHei UI", 8), anchor=tk.W,
+                           justify=tk.LEFT)
+        detail2.grid(row=1, column=0, sticky=tk.W)
+        state = {"frame": card, "dot": dot, "title": title, "sub": sub,
+                 "line": line, "rows": rows, "detail1": detail1,
+                 "detail2": detail2, "job": None,
+                 "sub_visible": True, "detail1_visible": True,
+                 "detail2_visible": True}
+        self._jenkins_card_states[job_name] = state
+        for w in (card, head, dot, title, sub, line, rows, detail1, detail2):
+            w.bind("<Button-1>",
+                   lambda e, s=state: self._open_jenkins_build(s["job"]))
+            w.bind("<Button-3>",
+                   lambda e, s=state: self._show_jenkins_card_menu(e, s["job"]))
             self._bind_card_border_hover(w, card)
         return state
 
-    def _create_jenkins_card_row(self, state, group, job):
-        import tkinter as tk
-        row = tk.Frame(state["rows"], bg=COLORS["bg_card"], cursor="hand2")
-        dot = tk.Label(row, text="●", bg=COLORS["bg_card"],
-                       font=("Microsoft YaHei UI", 8), width=2)
-        dot.pack(side=tk.LEFT)
-        name = tk.Label(row, text="", bg=COLORS["bg_card"], fg=COLORS["text_primary"],
-                        font=("Microsoft YaHei UI", 9), anchor=tk.W)
-        name.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        info = tk.Label(row, text="", bg=COLORS["bg_card"], fg=COLORS["text_secondary"],
-                        font=("Microsoft YaHei UI", 8), anchor=tk.E)
-        info.pack(side=tk.RIGHT, padx=(8, 0))
-        row.pack(fill=tk.X, pady=1)
-        row_state = {"row": row, "dot": dot, "name": name, "info": info, "job": job,
-                     "base_bg": COLORS["bg_card"], "hovered": False}
-        for w in (row, dot, name, info):
-            w.bind("<Enter>", lambda e, rs=row_state: self._jenkins_row_enter(rs), add="+")
-            w.bind("<Leave>", lambda e, rs=row_state: self._jenkins_row_leave(rs), add="+")
-            self._bind_card_border_hover(w, state["frame"])
-        for w in (row, dot, name, info):
-            w.bind("<Button-1>", lambda e, rs=row_state: self._open_jenkins_build(rs["job"]))
-            w.bind("<Button-3>",
-                   lambda e, g=group, rs=row_state: self._show_jenkins_card_menu(e, g, rs["job"]))
-        return row_state
-
-    def _paint_jenkins_row(self, row, color):
-        for widget in (row["row"], row["dot"], row["name"], row["info"]):
-            widget.configure(bg=color)
-
-    def _jenkins_row_enter(self, row):
-        if row["hovered"]:
+    def _set_jenkins_card_subtitle(self, state, text):
+        state["sub"].configure(text=text)
+        visible = bool(text)
+        if visible == state.get("sub_visible", False):
             return
-        row["hovered"] = True
-        self._paint_jenkins_row(row, COLORS["bg_hover"])
+        if visible:
+            state["sub"].pack(fill=tk.X, padx=10, pady=(0, 4), before=state["line"])
+        else:
+            state["sub"].pack_forget()
+        state["sub_visible"] = visible
 
-    def _jenkins_row_leave(self, row):
-        if self._pointer_in_widget(row["row"]):
+    def _set_jenkins_card_detail(self, state, key, row, text):
+        label = state[key]
+        label.configure(text=text)
+        visible = bool(text)
+        visible_key = key + "_visible"
+        if visible == state.get(visible_key, False):
             return
-        if not row["hovered"]:
-            return
-        row["hovered"] = False
-        self._paint_jenkins_row(row, row.get("base_bg", COLORS["bg_card"]))
+        if visible:
+            label.grid(row=row, column=0, sticky=tk.W)
+        else:
+            label.grid_remove()
+        state[visible_key] = visible
 
-    def _update_jenkins_card_row(self, row, job, fields=None):
+    def _update_jenkins_card(self, state, job, fields=None):
         if fields is None:
             fields = self._jenkins_card_fields()
         if job.get("building"):
@@ -5296,74 +5336,25 @@ class TrayNotifyApp:
             color = COLORS["offline"]
         else:
             color = COLORS["text_secondary"]
-        muted = job.get("name") in (self.dnd.get("jenkins") or {})
-        if muted:
-            color = COLORS["text_secondary"]
         name = str(job.get("name") or "")
-        alias = (self.notes.get("jenkins") or {}).get(name, "")
-        display = alias or name.rsplit("/", 1)[-1] or name
-        if fields["dnd"] and muted:
-            display = "[勿扰] " + display
-        row["job"] = job
-        row["dot"].configure(fg=color)
-        row["name"].configure(text=display, fg=color)
-        number = job.get("number") or 0
-        timestamp = job.get("timestamp") or 0
-        duration = job.get("duration") or 0
-        parts = []
-        if fields["build"] and number:
-            parts.append("#" + str(number))
-        if fields["branch"] and job.get("branch") and job.get("branch") != "-":
-            parts.append(str(job.get("branch")))
-        if fields["start"] and timestamp and not self._jenkins_cards_compact:
-            parts.append(format_timestamp(timestamp))
-        if fields["end"] and timestamp and not job.get("building") and not self._jenkins_cards_compact:
-            parts.append(format_timestamp(timestamp + duration) if duration
-                            else format_timestamp(timestamp))
-        if fields["duration"] and not job.get("building") and timestamp and duration:
-            parts.append(format_duration(duration))
-        row["info"].configure(text="  ·  ".join(parts))
+        if name in (self.dnd.get("jenkins") or {}):
+            color = COLORS["text_secondary"]
+        state["job"] = job
+        state["dot"].configure(fg=color)
+        state["title"].configure(
+            text=self._jenkins_card_display_name(job, fields), fg=color)
+        self._set_jenkins_card_subtitle(state, self._jenkins_card_parent(job))
+        lines = self._jenkins_card_detail_lines(
+            job, fields, bool(self._jenkins_cards_compact))
+        self._set_jenkins_card_detail(state, "detail1", 0, lines[0])
+        self._set_jenkins_card_detail(state, "detail2", 1, lines[1])
 
-    def _sync_jenkins_card(self, group, jobs):
-        state = self._ensure_jenkins_card(group)
-        total = len(jobs)
-        failures = sum(1 for j in jobs if j.get("failure"))
-        state["sub"].configure(text=str(total) + " 个任务  ·  " + str(failures) + " 个失败",
-                               fg=COLORS["offline"] if failures else COLORS["text_secondary"])
-        fields = self._jenkins_card_fields()
-        seen = set()
-        ordered_keys = []
-        for job in jobs:
-            key = str(job.get("name") or "")
-            seen.add(key)
-            ordered_keys.append(key)
-            row = state["rows_map"].get(key)
-            if row is None:
-                row = self._create_jenkins_card_row(state, group, job)
-                state["rows_map"][key] = row
-            self._update_jenkins_card_row(row, job, fields)
-        for key in list(state["rows_map"]):
-            if key not in seen:
-                state["rows_map"].pop(key)["row"].destroy()
-        for idx, key in enumerate(ordered_keys):
-            row = state["rows_map"].get(key)
-            if not row:
-                continue
-            base = COLORS["bg_row_alt"] if idx % 2 == 1 else COLORS["bg_card"]
-            row["base_bg"] = base
-            if not row["hovered"]:
-                self._paint_jenkins_row(row, base)
-        if ordered_keys != state["order"]:
-            state["order"] = ordered_keys
-            for key in ordered_keys:
-                row = state["rows_map"].get(key)
-                if row:
-                    row["row"].pack_forget()
-                    row["row"].pack(fill=tk.X, pady=1)
+    def _sync_jenkins_card(self, job_name, job):
+        state = self._ensure_jenkins_card(job_name)
+        self._update_jenkins_card(state, job)
 
-    def _jenkins_group_jobs(self, search_lower):
-        groups = {}
-        order = []
+    def _jenkins_card_jobs(self, search_lower):
+        jobs = []
         showing = 0
         for job in self.jenkins_jobs:
             name = str(job.get("name") or "")
@@ -5373,19 +5364,14 @@ class TrayNotifyApp:
             haystack = " ".join([name, alias, project, branch]).lower()
             if search_lower and search_lower not in haystack:
                 continue
-            group = name.rsplit("/", 1)[0] if "/" in name else JENKINS_UNGROUPED
-            if group not in groups:
-                groups[group] = []
-                order.append(group)
-            groups[group].append(job)
+            jobs.append(job)
             showing += 1
-        ordered = sorted(order, key=lambda g: g.lower())
-        return [(group, groups[group]) for group in ordered], showing
+        return jobs, showing
 
     def _update_jenkins_cards(self, search_lower=""):
         if not self._jenkins_cards_frame:
             return
-        groups, showing = self._jenkins_group_jobs(search_lower)
+        jobs, showing = self._jenkins_card_jobs(search_lower)
         configured = bool(self.jenkins_cfg.get("url"))
         empty = self._jenkins_cards_empty
         if empty:
@@ -5400,12 +5386,13 @@ class TrayNotifyApp:
             empty["label"].configure(text=text)
             empty["refresh"].pack(pady=(theme_mod.SPACING_SCALE[1], 0))
         names = []
-        for group, jobs in groups:
-            names.append(group)
-            self._sync_jenkins_card(group, jobs)
-        for group in list(self._jenkins_card_states):
-            if group not in names:
-                self._jenkins_card_states.pop(group)["frame"].destroy()
+        for job in jobs:
+            key = str(job.get("name") or "")
+            names.append(key)
+            self._sync_jenkins_card(key, job)
+        for key in list(self._jenkins_card_states):
+            if key not in names:
+                self._jenkins_card_states.pop(key)["frame"].destroy()
         if names != self._jenkins_card_order or not self._jenkins_card_cols:
             self._jenkins_card_order = names
             self._layout_jenkins_cards()
@@ -5416,7 +5403,7 @@ class TrayNotifyApp:
                 empty["frame"].grid()
         self._render_jenkins_status(showing, search_lower)
 
-    def _show_jenkins_card_menu(self, event, group, job):
+    def _show_jenkins_card_menu(self, event, job):
         if not job:
             return
         muted = job.get("name") in (self.dnd.get("jenkins") or {})
@@ -5587,6 +5574,8 @@ class TrayNotifyApp:
             self._open_jenkins_build(job)
 
     def _open_jenkins_build(self, job):
+        if not job:
+            return
         url = job.get("url") or ""
         if url:
             webbrowser.open(url)

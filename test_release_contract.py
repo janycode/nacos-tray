@@ -70,23 +70,39 @@ class VersionContractTests(unittest.TestCase):
 
 
 class RepositoryReleaseContractTests(unittest.TestCase):
-    def test_repository_is_ready_to_release_v2_2_0(self):
-        result = release_contract.check_release("v2.2.0", ROOT / "main.py")
-        self.assertEqual("v2.2.0", result["version"])
-        self.assertEqual("TrayNotify_v2.2.0.exe", result["exe_name"])
+    def current_tag(self):
+        app_version, _changelog = release_contract.load_main_contract(
+            ROOT / "main.py")
+        return release_contract.normalize_version(app_version)
 
-    def test_cli_accepts_matching_tag_and_rejects_other_tags(self):
+    def future_tag(self):
+        tag = self.current_tag()
+        major = int(tag[1:].split(".")[0]) + 1
+        return "v" + str(major) + ".0.0"
+
+    def test_repository_matches_its_declared_app_version(self):
+        tag = self.current_tag()
+
+        result = release_contract.check_release(tag, ROOT / "main.py")
+
+        self.assertEqual(tag, result["version"])
+        self.assertEqual("TrayNotify_" + tag + ".exe", result["exe_name"])
+
+    def test_cli_accepts_the_current_tag_and_rejects_another(self):
+        tag = self.current_tag()
+        other = self.future_tag()
+
         accepted = subprocess.run(
-            [sys.executable, str(SCRIPT), "check", "--tag", "v2.2.0"],
+            [sys.executable, str(SCRIPT), "check", "--tag", tag],
             cwd=str(ROOT), capture_output=True, text=True)
         self.assertEqual(0, accepted.returncode, accepted.stderr)
-        self.assertIn("TrayNotify_v2.2.0.exe", accepted.stdout)
+        self.assertIn("TrayNotify_" + tag + ".exe", accepted.stdout)
 
         rejected = subprocess.run(
-            [sys.executable, str(SCRIPT), "check", "--tag", "v2.1.0"],
+            [sys.executable, str(SCRIPT), "check", "--tag", other],
             cwd=str(ROOT), capture_output=True, text=True)
         self.assertNotEqual(0, rejected.returncode)
-        self.assertIn("v2.1.0", rejected.stderr)
+        self.assertIn(other, rejected.stderr)
 
 
 class Sha256SumsTests(unittest.TestCase):

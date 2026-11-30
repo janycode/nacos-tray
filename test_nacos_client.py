@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -180,6 +181,119 @@ class NacosClientTests(unittest.TestCase):
         }])
         self.assertEqual(1, len(tray.balloons))
         self.assertEqual("svc offline", tray.balloons[0][0])
+
+
+class FakeLoginResponse:
+    def __init__(self, payload):
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class LoginFallbackTests(unittest.TestCase):
+    """Nacos v3 登录地址回退：只有 404 才尝试下一个候选地址。"""
+
+    def client(self, context_path=""):
+        return NacosClient("127.0.0.1", 8848, "user", "secret", "dev2v",
+                           "ShenZhen", context_path)
+
+    def login_with(self, client, responder):
+        calls = []
+
+        def fake_urlopen(request, timeout=None):
+            calls.append(request.full_url)
+            return responder(request.full_url)
+
+        with patch("nacos_client.urllib.request.urlopen", fake_urlopen):
+            ok = client.login()
+        return ok, calls
+
+    def test_404_on_first_candidate_tries_the_next(self):
+        def responder(url):
+            if "/nacos/v3/" in url:
+                return FakeLoginResponse(
+                    {"accessToken": "token", "tokenTtl": 1200})
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+        client = self.client()
+        ok, calls = self.login_with(client, responder)
+
+        self.assertTrue(ok)
+        self.assertEqual(2, len(calls))
+        self.assertTrue(calls[0].endswith("/v3/auth/user/login"))
+        self.assertIn("/nacos/v3/auth/user/login", calls[1])
+
+    def test_network_error_stops_without_trying_the_second_candidate(self):
+        def responder(url):
+            raise urllib.error.URLError("offline")
+
+        client = self.client()
+        ok, calls = self.login_with(client, responder)
+
+        self.assertFalse(ok)
+        self.assertEqual(1, len(calls))
+        self.assertEqual(client._base_urls[0], client.base_url)
+
+    def test_other_http_errors_stop_immediately(self):
+        def responder(url):
+            raise urllib.error.HTTPError(url, 500, "Server Error", None, None)
+
+        client = self.client()
+        ok, calls = self.login_with(client, responder)
+
+        self.assertFalse(ok)
+        self.assertEqual(1, len(calls))
+
+    def test_missing_token_continues_while_a_candidate_remains(self):
+        def responder(url):
+            if "/nacos/v3/" in url:
+                return FakeLoginResponse(
+                    {"accessToken": "token", "tokenTtl": 1200})
+            return FakeLoginResponse({"code": 0})
+
+        client = self.client()
+        ok, calls = self.login_with(client, responder)
+
+        self.assertTrue(ok)
+        self.assertEqual(2, len(calls))
+
+    def test_missing_token_on_the_final_candidate_stops(self):
+        def responder(url):
+            return FakeLoginResponse({"code": 0})
+
+        client = self.client()
+        ok, calls = self.login_with(client, responder)
+
+        self.assertFalse(ok)
+        self.assertEqual(2, len(calls))
+
+    def test_missing_token_with_a_single_candidate_stops(self):
+        def responder(url):
+            return FakeLoginResponse({"code": 0})
+
+        client = self.client(context_path="custom")
+        ok, calls = self.login_with(client, responder)
+
+        self.assertFalse(ok)
+        self.assertEqual(1, len(calls))
+
+    def test_failure_restores_the_first_candidate_base_url(self):
+        def responder(url):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+        client = self.client()
+        ok, calls = self.login_with(client, responder)
+
+        self.assertFalse(ok)
+        self.assertEqual(2, len(calls))
+        self.assertEqual(client._base_urls[0], client.base_url)
 
 
 if __name__ == "__main__":

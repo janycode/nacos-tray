@@ -21,6 +21,9 @@ STYLE_CARD = "card"
 STYLE_GRADIENT = "gradient"
 STYLE_MINIMAL = "minimal"
 
+# 更新提示不隶属任何可关闭的通知源，始终直通
+SOURCE_UPDATE = "update"
+
 STYLE_OPTIONS = [
     (STYLE_DEFAULT, "默认通知"),
     (STYLE_CARD, "卡片浮窗"),
@@ -564,17 +567,17 @@ class NotifierCenter:
         self._dismissing_all = False
 
     def _source_enabled(self, source):
-        """只过滤明确关闭的通知源；更新提示与通用提示不受来源开关影响。"""
+        """空来源与更新提示直通；已知来源按开关过滤，未知来源不再放行。"""
+        if not source:
+            return True
+        if source == SOURCE_UPDATE:
+            return True
         getter = self._enabled_sources_getter
         if getter is None:
-            return True
-        if not source:
             return True
         try:
             enabled = getter()
             if not isinstance(enabled, dict):
-                return True
-            if source not in enabled:
                 return True
             return bool(enabled.get(source))
         except Exception:
@@ -761,6 +764,12 @@ class NotifierCenter:
                         lambda: self.handle_click(event))
                 else:
                     callbacks.pop("balloon_click", None)
+                # 系统气泡关闭/超时与自绘气泡一致：未点击就消失按 dismiss 处理
+                if event.get("on_dismiss") is not None:
+                    callbacks["balloon_timeout"] = (
+                        lambda: self.handle_dismiss(event))
+                else:
+                    callbacks.pop("balloon_timeout", None)
             tray.show_balloon(event.get("title", ""), body, icon)
         except Exception as exc:
             print("Native balloon failed: " + str(exc))

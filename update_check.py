@@ -264,15 +264,18 @@ def build_release_request(current_version):
     return request
 
 
-def _system_opener():
-    """用 ProxyHandler() 读取 Windows 系统代理设置后再访问网络。"""
+def system_opener():
+    """用 ProxyHandler() 读取 Windows 系统代理设置后再访问网络。
+
+    更新检查与更新下载共用这一实现，避免两处代理行为不一致。
+    """
     return urllib.request.build_opener(urllib.request.ProxyHandler()).open
 
 
 def fetch_latest_release(current_version, timeout=DEFAULT_TIMEOUT, opener=None):
     """请求官方仓库的最新稳定 Release，返回解析后的 JSON。"""
     request = build_release_request(current_version)
-    open_url = opener or _system_opener()
+    open_url = opener or system_opener()
     with open_url(request, timeout=timeout) as response:
         raw = response.read()
     return json.loads(raw.decode("utf-8"))

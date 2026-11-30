@@ -20,6 +20,7 @@ import config
 import theme as theme_mod
 import update_check
 import update_prompt
+import update_install
 import notifier as notifier_mod
 import daozai_sink
 from nacos_client import NacosClient
@@ -49,6 +50,19 @@ def show_error(msg):
         ctypes.windll.user32.MessageBoxW(0, str(msg), APP_NAME + " Error", 0x10)
     except:
         print("ERROR: " + str(msg))
+
+
+def _format_bytes(value):
+    """把字节数格式化为下载进度文本"""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        number = 0
+    if number >= 1024 * 1024:
+        return "%.1f" % (number / 1048576.0) + " MB"
+    if number >= 1024:
+        return "%.1f" % (number / 1024.0) + " KB"
+    return str(number) + " B"
 
 
 def _icon_path():
@@ -1293,6 +1307,8 @@ class SettingsDialog:
             self._update_actions, text="稍后提醒", command=self._defer_update)
         self._update_skip_button = ttk.Button(
             self._update_actions, text="跳过此版本", command=self._skip_update)
+        self._update_cancel_button = ttk.Button(
+            self._update_actions, text="取消更新", command=self._cancel_update)
         self._update_status_label = ttk.Label(
             parent, textvariable=self._update_status_var,
             font=theme_mod.font("micro"),
@@ -1384,6 +1400,13 @@ class SettingsDialog:
                 foreground=COLORS["text_secondary"])
         except Exception:
             pass
+        snapshot = self._stored_install_state()
+        if snapshot is not None and snapshot.phase in (
+                update_install.PHASE_DOWNLOADING,
+                update_install.PHASE_COUNTDOWN,
+                update_install.PHASE_RESTARTING):
+            self._render_install_state(snapshot)
+            return
         result = self._stored_update_result()
         if result is None:
             self._update_primary_var.set("尚未检查更新")
@@ -1422,16 +1445,76 @@ class SettingsDialog:
         self._update_meta_var.set("最近检查：" + result.checked_at)
         self._update_primary_label.configure(foreground=color)
         self._render_update_actions(result)
-        self._update_status_var.set(self._update_decision_text(result))
+        if snapshot is not None and snapshot.phase == update_install.PHASE_FAILED:
+            self._update_status_var.set(
+                snapshot.error or "更新失败，当前版本保持不变。")
+            try:
+                self._update_status_label.configure(
+                    foreground=COLORS["offline"])
+            except Exception:
+                pass
+        elif (snapshot is not None
+              and snapshot.phase == update_install.PHASE_CANCELLED):
+            self._update_status_var.set("已取消更新，当前版本保持不变。")
+        else:
+            self._update_status_var.set(self._update_decision_text(result))
 
-    def _render_update_actions(self, result):
+    def _render_install_state(self, snapshot):
+        """下载 / 倒计时 / 重启阶段覆盖关于页状态区"""
+        detail = []
+        version = snapshot.version or "新版本"
+        if snapshot.phase == update_install.PHASE_DOWNLOADING:
+            title = "正在下载更新 " + version
+            if snapshot.total > 0:
+                percent = int(round(snapshot.ratio * 100))
+                detail.append("已下载 " + _format_bytes(snapshot.downloaded)
+                              + " / " + _format_bytes(snapshot.total)
+                              + "（" + str(percent) + "%）")
+            else:
+                detail.append("正在下载更新文件与 SHA256SUMS.txt…")
+            status = "下载完成后会自动校验 SHA256，期间应用可继续使用。"
+            color = COLORS["primary"]
+        elif snapshot.phase == update_install.PHASE_COUNTDOWN:
+            seconds = int(snapshot.remaining + 0.999)
+            if seconds < 1:
+                seconds = 1
+            title = "更新已就绪，即将重启"
+            detail.append("将在 " + str(seconds) + " 秒后退出并安装 "
+                          + version + "。")
+            status = "点击“取消更新”可保持当前版本，不替换也不重启。"
+            color = COLORS["primary"]
+        else:
+            title = "正在重启以完成更新"
+            detail.append("应用退出后由临时助手备份并替换程序，然后启动新版。")
+            status = ""
+            color = COLORS["primary"]
+        self._update_primary_var.set(title)
+        self._update_detail_var.set(chr(10).join(detail))
+        self._update_meta_var.set("")
+        self._update_primary_label.configure(foreground=color)
+        self._update_status_var.set(status)
+        self._render_update_actions(None, install_phase=snapshot.phase)
+
+    def _stored_install_state(self):
+        if self.app is not None and hasattr(self.app, "update_install_snapshot"):
+            return self.app.update_install_snapshot()
+        return None
+
+    def _render_update_actions(self, result, install_phase=None):
         if not hasattr(self, "_update_actions"):
             return
         sp_sm = theme_mod.SPACING_SCALE[1]
         for button in (self._update_install_button,
                        self._update_defer_button,
-                       self._update_skip_button):
+                       self._update_skip_button,
+                       self._update_cancel_button):
             button.pack_forget()
+        if install_phase in (update_install.PHASE_DOWNLOADING,
+                             update_install.PHASE_COUNTDOWN):
+            self._update_cancel_button.pack(side=tk.LEFT)
+            return
+        if install_phase == update_install.PHASE_RESTARTING:
+            return
         if result is None or not result.available:
             return
         self._update_install_button.pack(side=tk.LEFT)
@@ -1456,6 +1539,9 @@ class SettingsDialog:
         else:
             status = update_prompt.INSTALL_NOT_WIRED
             message = "更新执行器尚未接入：本版本只检查更新，不会下载或替换程序。"
+        if status == update_prompt.INSTALL_STARTED:
+            self._render_update_section()
+            return
         self._update_status_var.set(message)
         color = (COLORS["primary"] if status == update_prompt.INSTALL_STARTED
                  else COLORS["warning"])
@@ -1463,6 +1549,11 @@ class SettingsDialog:
             self._update_status_label.configure(foreground=color)
         except Exception:
             pass
+
+    def _cancel_update(self):
+        if self.app is not None and hasattr(self.app, "cancel_update_install"):
+            self.app.cancel_update_install()
+        self._render_update_section()
 
     def _defer_update(self):
         if self.app is not None and hasattr(self.app, "defer_update"):
@@ -3450,9 +3541,15 @@ class TrayNotifyApp:
         self._last_pin_click = None
         self._poll_in_progress = False
         self.update_check_result = None
+        self.update_install_state = None
+        self._install_manager = None
+        self._install_poll_job = None
+        self._install_notified_phase = ""
+        self._updating = False
         self._update_controller = update_prompt.UpdateController(
             store=update_prompt.UpdateStateStore(config.UPDATE_STATE_FILE),
             current_version=APP_VERSION)
+        self._update_controller.set_installer(self._start_update_install)
         self._update_check_job = None
         self._update_remind_job = None
         self._dialogs = {}
@@ -4150,10 +4247,131 @@ class TrayNotifyApp:
         self._show_settings(page=SettingsDialog.PAGE_ABOUT)
 
     def start_update_install(self, result=None):
-        """“立即更新”执行入口；后续票通过 set_installer 接入下载与替换"""
+        """“立即更新”入口：门禁通过后开始后台下载与校验"""
         if self._update_controller is None:
             return update_prompt.INSTALL_UNAVAILABLE, "更新控制器未初始化。"
         return self._update_controller.request_install(result)
+
+    def _start_update_install(self, result):
+        """安装器回调：创建会话并立即返回，下载在后台线程进行"""
+        if self._install_manager is not None:
+            state = self._install_manager.snapshot()
+            if state.active:
+                raise RuntimeError("已有更新正在下载或等待重启。")
+        manager = update_install.UpdateInstallManager(
+            result,
+            current_exe=update_install.current_executable(),
+            error_file=str(config.UPDATE_ERROR_FILE),
+            process_id=os.getpid())
+        ok, message = manager.start()
+        if not ok:
+            self.update_install_state = manager.snapshot()
+            raise RuntimeError(message)
+        self._install_manager = manager
+        self.update_install_state = manager.snapshot()
+        self._install_notified_phase = ""
+        self._schedule_install_poll(0)
+        self._refresh_update_dialogs()
+        return message
+
+    def _schedule_install_poll(self, delay_ms=300):
+        if not self.root or not self.running:
+            return
+        if self._install_poll_job is not None:
+            try:
+                self.root.after_cancel(self._install_poll_job)
+            except Exception:
+                pass
+            self._install_poll_job = None
+        try:
+            self._install_poll_job = self.root.after(
+                int(delay_ms), self._poll_update_install)
+        except Exception:
+            self._install_poll_job = None
+
+    def _poll_update_install(self):
+        self._install_poll_job = None
+        if (not self.running or self.root is None
+                or self._install_manager is None):
+            return
+        snapshot = self._install_manager.poll()
+        self.update_install_state = snapshot
+        if snapshot.phase == update_install.PHASE_COUNTDOWN:
+            if self._install_notified_phase != snapshot.phase:
+                self._install_notified_phase = snapshot.phase
+                self._notify(
+                    "更新已下载并通过校验",
+                    "将在 5 秒后退出并安装 " + (snapshot.version or "新版本")
+                    + "，可在“关于”页取消。",
+                    "info", source=SOURCE_UPDATE, clickable=True)
+        elif snapshot.phase == update_install.PHASE_FAILED:
+            if self._install_notified_phase != snapshot.phase:
+                self._install_notified_phase = snapshot.phase
+                self._notify("更新失败",
+                             snapshot.error or "下载或校验更新时发生错误。",
+                             "error", source=SOURCE_UPDATE)
+        elif snapshot.phase == update_install.PHASE_CANCELLED:
+            if self._install_notified_phase != snapshot.phase:
+                self._install_notified_phase = snapshot.phase
+                self._notify("已取消更新", "当前版本保持不变。", "info",
+                             source=SOURCE_UPDATE)
+        self._refresh_update_dialogs()
+        if snapshot.phase == update_install.PHASE_COUNTDOWN:
+            if self._install_manager.countdown_expired():
+                self._finish_update_install()
+                return
+        if snapshot.phase in (update_install.PHASE_DOWNLOADING,
+                              update_install.PHASE_COUNTDOWN):
+            self._schedule_install_poll(300)
+
+    def _finish_update_install(self):
+        """倒计时结束：启动隐藏助手，然后正常退出主程序"""
+        manager = self._install_manager
+        if manager is None:
+            return
+        ok, message = manager.launch_replacement()
+        self.update_install_state = manager.snapshot()
+        self._refresh_update_dialogs()
+        if not ok:
+            self._notify("更新失败", message, "error", source=SOURCE_UPDATE)
+            return
+        self._updating = True
+        self._notify(
+            "正在更新",
+            "应用即将退出，由临时助手替换程序并重新启动新版。",
+            "info", source=SOURCE_UPDATE)
+        if self.root is not None:
+            self.root.after(500, self.quit)
+        else:
+            self.quit()
+
+    def cancel_update_install(self):
+        if self._install_manager is None:
+            return False
+        cancelled = self._install_manager.cancel()
+        self.update_install_state = self._install_manager.snapshot()
+        self._refresh_update_dialogs()
+        return cancelled
+
+    def update_install_snapshot(self):
+        if self._install_manager is None:
+            return self.update_install_state
+        return self._install_manager.snapshot()
+
+    def _report_failed_update(self):
+        """旧版重新启动后读取助手留下的失败原因，通知一次并删除"""
+        try:
+            error = update_install.consume_install_error(
+                str(config.UPDATE_ERROR_FILE))
+        except Exception:
+            return
+        if not error:
+            return
+        message = error.get("message") or "更新助手未能完成替换。"
+        self._notify(
+            "更新失败，已恢复旧版本",
+            "更新没有完成，当前版本仍可正常使用。原因：" + message,
+            "error", source=SOURCE_UPDATE)
 
     def defer_update(self, result=None):
         if self._update_controller is not None:
@@ -6559,6 +6777,7 @@ class TrayNotifyApp:
             remote_emit=self._daozai.push,
             enabled_sources=self._enabled_sources_map,
         )
+        self._report_failed_update()
         nacos_ready = (self._source_enabled(SOURCE_NACOS)
                        and bool(self.nacos_cfg.get("ip")))
         jenkins_ready = (self._source_enabled(SOURCE_JENKINS)
@@ -6594,6 +6813,17 @@ class TrayNotifyApp:
             except Exception:
                 pass
             self._update_remind_job = None
+        if self._install_poll_job is not None and self.root:
+            try:
+                self.root.after_cancel(self._install_poll_job)
+            except Exception:
+                pass
+            self._install_poll_job = None
+        if self._install_manager is not None and not self._updating:
+            try:
+                self._install_manager.cancel()
+            except Exception:
+                pass
         if self._jenkins_monitor:
             self._jenkins_monitor.stop()
             self._jenkins_monitor = None

@@ -7,12 +7,13 @@ import update_check
 CURRENT = "v2.2.0"
 
 
-def asset(name):
-    return {
-        "name": name,
-        "browser_download_url": "https://example.invalid/" + name,
-        "size": 1024,
-    }
+def asset(name, url=None):
+    if url is None:
+        url = "https://example.invalid/" + name
+    item = {"name": name, "size": 1024}
+    if url is not False:
+        item["browser_download_url"] = url
+    return item
 
 
 def release(tag="v2.3.0", draft=False, prerelease=False, assets=None, body=None):
@@ -68,6 +69,10 @@ class EvaluateReleaseTests(unittest.TestCase):
         self.assertEqual("v2.3.0", result.latest_version)
         self.assertEqual("TrayNotify_v2.3.0.exe", result.asset_name)
         self.assertEqual("SHA256SUMS.txt", result.checksums_name)
+        self.assertEqual(
+            "https://example.invalid/TrayNotify_v2.3.0.exe", result.asset_url)
+        self.assertEqual(
+            "https://example.invalid/SHA256SUMS.txt", result.checksums_url)
         self.assertEqual("新增手动检查更新；修复托盘图标闪烁", result.summary)
         self.assertEqual(
             "https://github.com/janycode/nacos-tray/releases/tag/v2.3.0",
@@ -138,6 +143,50 @@ class EvaluateReleaseTests(unittest.TestCase):
 
         self.assertEqual(update_check.STATUS_NOT_UPDATABLE, result.status)
         self.assertFalse(result.available)
+
+    def test_missing_download_url_blocks_update(self):
+        for missing in ("TrayNotify_v2.3.0.exe", "SHA256SUMS.txt"):
+            with self.subTest(missing=missing):
+                assets = [
+                    asset("TrayNotify_v2.3.0.exe"),
+                    asset("SHA256SUMS.txt"),
+                ]
+                for item in assets:
+                    if item["name"] == missing:
+                        item.pop("browser_download_url", None)
+                result = update_check.evaluate_release(
+                    release(assets=assets), CURRENT)
+
+                self.assertEqual(
+                    update_check.STATUS_NOT_UPDATABLE, result.status)
+                self.assertFalse(result.available)
+                self.assertEqual(
+                    update_check.REASON_UNSAFE_ASSET_URL, result.reason)
+                self.assertIn("HTTPS", result.message)
+
+    def test_insecure_download_url_blocks_update(self):
+        for url in ("http://example.invalid/TrayNotify_v2.3.0.exe",
+                    "ftp://example.invalid/SHA256SUMS.txt",
+                    "javascript:alert(1)",
+                    "",
+                    None,
+                    42):
+            with self.subTest(url=url):
+                name = ("TrayNotify_v2.3.0.exe"
+                        if "TrayNotify" in str(url) else "SHA256SUMS.txt")
+                assets = [asset("TrayNotify_v2.3.0.exe"),
+                          asset("SHA256SUMS.txt")]
+                for item in assets:
+                    if item["name"] == name:
+                        item["browser_download_url"] = url
+                result = update_check.evaluate_release(
+                    release(assets=assets), CURRENT)
+
+                self.assertEqual(
+                    update_check.STATUS_NOT_UPDATABLE, result.status)
+                self.assertFalse(result.available)
+                self.assertEqual(
+                    update_check.REASON_UNSAFE_ASSET_URL, result.reason)
 
 
 class CheckForUpdateTests(unittest.TestCase):

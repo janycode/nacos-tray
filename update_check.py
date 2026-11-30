@@ -14,6 +14,7 @@
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
@@ -39,6 +40,7 @@ REASON_DRAFT = "draft"
 REASON_PRERELEASE = "prerelease"
 REASON_INVALID_VERSION = "invalid-version"
 REASON_MISSING_ASSETS = "missing-assets"
+REASON_UNSAFE_ASSET_URL = "unsafe-asset-url"
 REASON_NETWORK = "network"
 REASON_HTTP = "http"
 REASON_PARSE = "parse"
@@ -67,6 +69,8 @@ class UpdateCheckResult:
     release_url: str = ""
     asset_name: str = ""
     checksums_name: str = ""
+    asset_url: str = ""
+    checksums_url: str = ""
 
     @property
     def available(self):
@@ -128,9 +132,29 @@ def _current_text(current_version):
     return ""
 
 
+def secure_download_url(value):
+    """仅接受非空 HTTPS 绝对地址；其余一律返回空串。
+
+    下载器据此拒绝 http、缺失或畸形的 ``browser_download_url``。
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        return ""
+    return text
+
+
 def _result(status, current_version, checked_at, latest_version=None,
             reason="", message="", summary="", release_url="",
-            asset_name="", checksums_name=""):
+            asset_name="", checksums_name="", asset_url="",
+            checksums_url=""):
     return UpdateCheckResult(
         status=status,
         current_version=_current_text(current_version),
@@ -142,6 +166,8 @@ def _result(status, current_version, checked_at, latest_version=None,
         release_url=release_url,
         asset_name=asset_name,
         checksums_name=checksums_name,
+        asset_url=asset_url,
+        checksums_url=checksums_url,
     )
 
 
@@ -188,11 +214,11 @@ def evaluate_release(payload, current_version, checked_at=None):
             message="已是最新版本 " + _current_text(current_version))
 
     required = (exe_name_for(tag), CHECKSUMS_NAME)
-    present = set()
+    assets = {}
     for item in payload.get("assets") or []:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
-            present.add(item["name"])
-    missing = [name for name in required if name not in present]
+            assets.setdefault(item["name"], item)
+    missing = [name for name in required if name not in assets]
     if missing:
         return _result(
             STATUS_NOT_UPDATABLE, current_version, stamp,
@@ -200,6 +226,20 @@ def evaluate_release(payload, current_version, checked_at=None):
             reason=REASON_MISSING_ASSETS,
             message="最新 Release " + tag + " 缺少必需资产（"
                     + "、".join(missing) + "），暂不可更新")
+
+    asset_url = secure_download_url(assets[required[0]].get(
+        "browser_download_url"))
+    checksums_url = secure_download_url(assets[required[1]].get(
+        "browser_download_url"))
+    if not asset_url or not checksums_url:
+        return _result(
+            STATUS_NOT_UPDATABLE, current_version, stamp,
+            latest_version=latest_version,
+            reason=REASON_UNSAFE_ASSET_URL,
+            message="最新 Release " + tag
+                    + " 的下载地址缺失或不是 HTTPS，为了安全暂不可更新",
+            asset_name=required[0],
+            checksums_name=required[1])
 
     release_url = payload.get("html_url")
     return _result(
@@ -210,7 +250,9 @@ def evaluate_release(payload, current_version, checked_at=None):
         summary=summarize_notes(payload.get("body")),
         release_url=release_url if isinstance(release_url, str) else "",
         asset_name=required[0],
-        checksums_name=required[1])
+        checksums_name=required[1],
+        asset_url=asset_url,
+        checksums_url=checksums_url)
 
 
 def build_release_request(current_version):

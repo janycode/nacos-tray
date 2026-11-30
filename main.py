@@ -332,6 +332,27 @@ CHANGELOG = [
 ]
 
 
+def changelog_default_open(changelog):
+    """更新记录默认展开的条目索引：仅第一条（最新正式版本）"""
+    return {0} if changelog else set()
+
+
+def changelog_toggle(open_indices, index):
+    """切换一条更新记录的展开状态，返回新的索引集合；条目之间互不影响"""
+    toggled = set(open_indices)
+    if index in toggled:
+        toggled.discard(index)
+    else:
+        toggled.add(index)
+    return toggled
+
+
+def changelog_heading(version, name, items, expanded):
+    """更新记录条目头部文案：箭头 + 版本号 + 程序名与条数"""
+    arrow = "▼" if expanded else "▶"
+    return arrow + " " + version + "  " + name + "  ·  " + str(len(items)) + " 条"
+
+
 class ThinScrollbar(tk.Canvas):
     """跟随主题的 6px 细滚动条；可外接 controller 处理虚拟滚动"""
 
@@ -490,6 +511,8 @@ class SettingsDialog:
         self._scroll_pos = 0.0
         self._appearance_canvas = None
         self._about_canvas = None
+        self._changelog_open = changelog_default_open(CHANGELOG)
+        self._changelog_entries = []
         self._notes_trees = {}
         self._capture_action = None
         self._shortcut_widgets = {}
@@ -637,6 +660,8 @@ class SettingsDialog:
         self._shortcut_widgets = {}
         self._appearance_canvas = None
         self._about_canvas = None
+        self._changelog_entries = []
+        self._reset_changelog_state()
         self._notes_trees = {}
         self._nav_source_labels = {}
         self._disabled_pages = {}
@@ -1260,18 +1285,62 @@ class SettingsDialog:
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self._about_canvas = canvas
-        for version, name, items in CHANGELOG:
-            tk.Label(inner, text=version + "  " + name, bg=COLORS["bg_main"],
-                     fg=COLORS["text_primary"],
-                     font=theme_mod.font("body", True), anchor=tk.W,
-                     justify=tk.LEFT, wraplength=520).pack(fill=tk.X, pady=(sp_sm, sp_xs))
-            for item in items:
-                tk.Label(inner, text="• " + item, bg=COLORS["bg_main"],
-                         fg=COLORS["text_secondary"],
-                         font=theme_mod.font("secondary"), anchor=tk.W,
-                         justify=tk.LEFT, wraplength=520).pack(
-                    fill=tk.X, padx=(sp_md, 0))
+        for index, (version, name, items) in enumerate(CHANGELOG):
+            self._changelog_entries.append(
+                self._build_changelog_entry(inner, index, version, name, items))
+        self._apply_changelog_state()
         return page
+
+    def _build_changelog_entry(self, parent, index, version, name, items):
+        """构建单条可折叠的更新记录：头部一行 + 内容一个 Frame"""
+        import tkinter as tk
+        sp_xs, sp_sm, sp_md = theme_mod.SPACING_SCALE[0], theme_mod.SPACING_SCALE[1], theme_mod.SPACING_SCALE[2]
+        block = tk.Frame(parent, bg=COLORS["bg_main"])
+        block.pack(fill=tk.X)
+        head = tk.Frame(block, bg=COLORS["bg_main"], cursor="hand2")
+        head.pack(fill=tk.X, pady=(sp_sm, sp_xs))
+        arrow = tk.Label(head, text="", bg=COLORS["bg_main"],
+                         fg=COLORS["text_secondary"],
+                         font=theme_mod.font("secondary", True), anchor=tk.W)
+        arrow.pack(side=tk.LEFT)
+        tk.Label(head, text=version, bg=COLORS["bg_main"],
+                 fg=COLORS["text_primary"],
+                 font=theme_mod.font("body", True), anchor=tk.W).pack(
+            side=tk.LEFT, padx=(2, 0))
+        tk.Label(head, text=name + "  ·  " + str(len(items)) + " 条",
+                 bg=COLORS["bg_main"], fg=COLORS["text_secondary"],
+                 font=theme_mod.font("secondary"), anchor=tk.W).pack(
+            side=tk.LEFT, padx=(sp_sm, 0))
+        body = tk.Frame(block, bg=COLORS["bg_main"])
+        for item in items:
+            tk.Label(body, text="• " + item, bg=COLORS["bg_main"],
+                     fg=COLORS["text_secondary"],
+                     font=theme_mod.font("secondary"), anchor=tk.W,
+                     justify=tk.LEFT, wraplength=520).pack(
+                fill=tk.X, padx=(sp_md, 0))
+        for widget in [head] + head.winfo_children():
+            widget.bind("<Button-1>", lambda e, i=index: self._toggle_changelog(i))
+        return {"block": block, "head": head, "arrow": arrow, "body": body}
+
+    def _apply_changelog_state(self):
+        """按当前展开集合显示/隐藏各条内容，并更新头部箭头"""
+        import tkinter as tk
+        for index, entry in enumerate(getattr(self, "_changelog_entries", [])):
+            expanded = index in self._changelog_open
+            entry["arrow"].configure(text="▼" if expanded else "▶")
+            if expanded:
+                entry["body"].pack(fill=tk.X)
+            else:
+                entry["body"].pack_forget()
+
+    def _toggle_changelog(self, index):
+        """切换一条更新记录的展开状态"""
+        self._changelog_open = changelog_toggle(self._changelog_open, index)
+        self._apply_changelog_state()
+
+    def _reset_changelog_state(self):
+        """重建时重置折叠状态：只展开第一条"""
+        self._changelog_open = changelog_default_open(CHANGELOG)
 
     def _build_update_section(self, parent):
         """关于页更新区：检查按钮、最近结果与立即更新/稍后/跳过操作"""

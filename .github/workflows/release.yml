@@ -102,7 +102,7 @@ jobs:
         if: env.IS_TAG_RELEASE == 'true'
         run: python .github/scripts/release_notes.py
         env:
-          GITHUB_REF_NAME: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
       - name: Publish release
         if: env.IS_TAG_RELEASE == 'true'

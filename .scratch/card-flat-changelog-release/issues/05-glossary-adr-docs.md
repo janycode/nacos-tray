@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 03
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `GLOSSARY.md` 重写「Jenkins 卡片」：卡片视图下对应一个构建任务的一张卡片，卡内展示该任务的最新构建快照；`_Avoid_` 改为「任务卡片、Job 卡片、分组卡片」
 - [ ] `GLOSSARY.md` 删除「未分组」词条
@@ -17,3 +17,7 @@
 - [ ] 更新 `CHANGELOG` 首条（v2.2.0），加入本次三项改动
 
 ## Comments
+
+GLOSSARY 与 ADR 部分在设计阶段完成（`7824134`）：重写「Jenkins 卡片」、删「未分组」、新增「更新记录」；改写 ADR 0011；新增 ADR 0013。
+
+其余三项实现在 `impl/05`（`6a5e48f` + `36e4248`），合并于 `260497c`：README 更新卡片视图、更新记录交互、自动发布（触发方式表、契约、门禁五步、手动重跑）与构建章节；AGENTS.md 删除 IExpress/SED/Launcher.cs 段并改为 CLI 打包说明；`CHANGELOG` 的 v2.2.0 追加三条并修正旧条目与平铺方案的一致性。合并后 174 个测试通过，两条契约命令 rc=0。

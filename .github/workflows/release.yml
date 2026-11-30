@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v2.2.0); empty runs checks only"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -12,6 +19,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  IS_TAG_RELEASE: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') || github.ref_type == 'tag' }}
+
 jobs:
   release:
     runs-on: windows-latest
@@ -19,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -29,15 +42,23 @@ jobs:
         run: python -m unittest -v
 
       - name: Check release contract
-        run: python .github/scripts/release_contract.py check --tag "${{ github.ref_name }}"
+        if: env.IS_TAG_RELEASE == 'true'
+        shell: pwsh
+        run: python .github/scripts/release_contract.py check --tag "$env:RELEASE_TAG"
+
+      - name: Check version contract
+        if: env.IS_TAG_RELEASE != 'true'
+        run: python .github/scripts/release_contract.py check-version
 
       - name: Install PyInstaller
+        if: env.IS_TAG_RELEASE == 'true'
         run: python -m pip install --upgrade pip "pyinstaller==6.21.0"
 
       - name: Build executable
+        if: env.IS_TAG_RELEASE == 'true'
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $name = "TrayNotify_$tag"
           pyinstaller --noconfirm --clean --onefile --windowed `
             --name $name `
@@ -46,27 +67,50 @@ jobs:
             main.py
 
       - name: Generate SHA256SUMS
+        if: env.IS_TAG_RELEASE == 'true'
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           python .github/scripts/release_contract.py sha256 `
             --output dist/SHA256SUMS.txt `
             "dist/TrayNotify_$tag.exe"
 
       - name: Verify SHA256SUMS
+        if: env.IS_TAG_RELEASE == 'true'
         run: python .github/scripts/release_contract.py verify dist/SHA256SUMS.txt
 
+      - name: Smoke test executable
+        if: env.IS_TAG_RELEASE == 'true'
+        shell: pwsh
+        run: |
+          $exe = "dist/TrayNotify_$env:RELEASE_TAG.exe"
+          if (!(Test-Path $exe)) { throw "missing build artifact: $exe" }
+          $process = Start-Process -FilePath $exe -PassThru
+          $deadline = (Get-Date).AddSeconds(10)
+          while ((Get-Date) -lt $deadline) {
+            if ($process.HasExited) {
+              throw "smoke test failed: $exe exited early with code $($process.ExitCode)"
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (!$process.HasExited) {
+            try { Stop-Process -Id $process.Id -Force } catch { }
+          }
+          Write-Host "smoke test passed: $exe stayed alive for 10 seconds"
+
       - name: Generate release notes
+        if: env.IS_TAG_RELEASE == 'true'
         run: python .github/scripts/release_notes.py
         env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_NAME: ${{ inputs.tag || github.ref_name }}
 
       - name: Publish release
+        if: env.IS_TAG_RELEASE == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $exe = "dist/TrayNotify_$tag.exe"
           $sums = "dist/SHA256SUMS.txt"
           if (!(Test-Path $exe)) { throw "missing required asset: $exe" }

@@ -18,7 +18,8 @@ MAX_TITLE = 120
 MAX_MARKDOWN = 32 * 1024
 TIMEOUT = 1.0
 RETRY_DELAYS = (0.3, 0.6, 1.2)
-SOURCE_PREFIX = {"nacos": "[Nacos] ", "jenkins": "[Jenkins] "}
+SOURCE_PREFIX = {"nacos": "[Nacos] ", "jenkins": "[Jenkins] ",
+                 "update": "[Update] "}
 
 
 def _fit(text, limit):

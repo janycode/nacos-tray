@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import update_check
 import update_download
@@ -247,6 +248,68 @@ class DownloadFailureTests(DownloadTestCase):
         self.assertEqual(update_download.REASON_CANCELLED,
                          caught.exception.reason)
         self.assertFalse(self.directory.exists())
+
+
+class AssetPathDefenseTests(DownloadTestCase):
+    def test_invalid_latest_versions_never_reach_the_network(self):
+        network = FakeNetwork({})
+        for latest in ("../v2.3.0", "v2.3.0/../../evil", "v2.3", "latest", ""):
+            with self.subTest(latest=latest):
+                result = replace(available_result(), latest_version=latest)
+                with self.assertRaises(update_download.DownloadError) as caught:
+                    update_download.download_assets(
+                        result, str(self.directory), opener=network)
+                self.assertEqual(update_download.REASON_INVALID_VERSION,
+                                 caught.exception.reason)
+        self.assertEqual([], network.calls)
+        self.assertFalse(self.directory.exists())
+
+    def test_asset_names_with_path_parts_are_rejected(self):
+        network = FakeNetwork({})
+        names = ("../TrayNotify_v2.3.0.exe",
+                 "sub/TrayNotify_v2.3.0.exe",
+                 "sub\\TrayNotify_v2.3.0.exe",
+                 "..\\evil.exe")
+        for name in names:
+            with self.subTest(name=name):
+                result = replace(available_result(), asset_name=name)
+                with self.assertRaises(update_download.DownloadError) as caught:
+                    update_download.download_assets(
+                        result, str(self.directory), opener=network)
+                self.assertEqual(update_download.REASON_UNSAFE_ASSET_NAME,
+                                 caught.exception.reason)
+        self.assertEqual([], network.calls)
+        self.assertFalse(self.directory.exists())
+        self.assertFalse((self.directory.parent / "evil.exe").exists())
+        self.assertFalse((self.directory.parent / "escape.exe").exists())
+
+    def test_plain_asset_name_is_still_accepted(self):
+        network = self.network()
+        result = replace(available_result(),
+                         asset_name=EXE_NAME)
+
+        downloaded = update_download.download_assets(
+            result, str(self.directory), opener=network)
+
+        self.assertEqual(EXE_NAME, downloaded.asset_name)
+
+
+class SharedOpenerTests(DownloadTestCase):
+    def test_default_opener_is_exposed_by_update_check(self):
+        network = self.network()
+        calls = []
+
+        def factory():
+            calls.append(True)
+            return network
+
+        with patch.object(update_check, "system_opener", factory):
+            downloaded = update_download.download_assets(
+                available_result(), str(self.directory))
+
+        self.assertTrue(calls)
+        self.assertEqual([SUMS_URL, EXE_URL], network.calls)
+        self.assertTrue(Path(downloaded.exe_path).exists())
 
 
 class DownloadTaskTests(DownloadTestCase):

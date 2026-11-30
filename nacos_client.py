@@ -56,7 +56,8 @@ class NacosClient:
             "password": self.password
         }).encode("utf-8")
         last_error = None
-        for base_url in self._base_urls:
+        for index, base_url in enumerate(self._base_urls):
+            has_next = index + 1 < len(self._base_urls)
             self.base_url = base_url
             url = f"{self.base_url}/auth/user/login"
             log(f"Logging in to {url}")
@@ -68,6 +69,8 @@ class NacosClient:
                 token = result.get("accessToken", "")
                 if not token:
                     last_error = ValueError("login response did not include accessToken")
+                    if has_next:
+                        continue
                     break
                 expire_seconds = result.get("tokenTtl", 1200)
                 self.token = token
@@ -77,11 +80,17 @@ class NacosClient:
             except urllib.error.HTTPError as e:
                 last_error = e
                 e.close()
-                if e.code == 404 and base_url != self._base_urls[-1]:
+                # 只有 404（该部署没有这个 v3 路径）才值得尝试下一个候选地址；
+                # 其他 HTTP 错误重试只会让用户多等一轮。
+                if e.code == 404 and has_next:
                     continue
+                break
             except Exception as e:
+                # 断网/超时等错误与地址前缀无关，立即停止，避免双倍等待
                 last_error = e
+                break
         log(f"Login failed: {last_error}")
+        self.base_url = self._base_urls[0]
         self.token = None
         self.token_expire_time = 0
         return False

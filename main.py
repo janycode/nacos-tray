@@ -33,6 +33,7 @@ from jenkins_monitor import JenkinsMonitor
 APP_NAME = "Tray Notify Tool"
 APP_VERSION = "v2.2.0"
 UPDATE_CHECK_START_DELAY_MS = 3000
+UPDATE_PROMPT_DEDUPE_SECONDS = 10
 
 SOURCE_NACOS = "nacos"
 SOURCE_JENKINS = "jenkins"
@@ -233,6 +234,9 @@ JENKINS_CARD_FIELD_LABELS = [
 JENKINS_UNGROUPED = "未分组"
 CHANGELOG = [
     ("v2.2.0", "TrayNotify_v2.2.0.exe", [
+        "新增自动更新：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启，失败自动回滚",
+        "新增发布门禁：标签、程序版本与更新记录必须一致，Release 必须附带版本化 exe 与 SHA256SUMS.txt",
+        "适配 Nacos v3 Open API，兼容根路径与 /nacos 前缀两种部署",
         "Jenkins 新增卡片视图：按文件夹分组展示构建任务，与 Nacos 共用视图模式",
         "外观设置新增 Jenkins 卡片字段配置，名称字号等设置两个来源共用",
         "搜索同时匹配 Jenkins 任务名、备注、项目与分支",
@@ -3552,6 +3556,8 @@ class TrayNotifyApp:
         self._update_controller.set_installer(self._start_update_install)
         self._update_check_job = None
         self._update_remind_job = None
+        self._last_update_prompt_version = ""
+        self._last_update_prompt_at = 0.0
         self._dialogs = {}
         self._theme_job = None
         self._shortcut_sequences = []
@@ -4159,8 +4165,11 @@ class TrayNotifyApp:
                 if self.root is not None:
                     self.root.after(
                         0, lambda: self._finish_update_check(result, manual))
+                else:
+                    self._update_controller.abort_check()
             except Exception:
-                self._update_controller.finish_check(result)
+                # 主线程已不可用：只清理检查标志，绝不从后台线程写状态/UI
+                self._update_controller.abort_check()
 
         threading.Thread(target=worker, daemon=True).start()
         return True
@@ -4193,6 +4202,14 @@ class TrayNotifyApp:
 
     def _show_update_prompt(self, result):
         latest = result.latest_version or ""
+        now = time.time()
+        # 提醒与自动检查可能在同一秒内先后完成，同一版本只提示一次
+        if (latest and latest == self._last_update_prompt_version
+                and now - self._last_update_prompt_at
+                < UPDATE_PROMPT_DEDUPE_SECONDS):
+            return
+        self._last_update_prompt_version = latest
+        self._last_update_prompt_at = now
         lines = ["当前版本：" + result.current_version,
                  "最新版本：" + latest]
         if result.summary:
@@ -4210,7 +4227,7 @@ class TrayNotifyApp:
         self._refresh_update_dialogs()
 
     def _schedule_update_reminder(self):
-        """稍后提醒到期时用缓存结果再提示一次，不额外发起网络请求"""
+        """按持久化的稍后截止时间排程；重启后也能继续生效"""
         if self._update_remind_job is not None and self.root:
             try:
                 self.root.after_cancel(self._update_remind_job)
@@ -4219,29 +4236,40 @@ class TrayNotifyApp:
             self._update_remind_job = None
         if not self.root or self._update_controller is None:
             return
-        remaining = (self._update_controller.state.snooze_until
-                     - self._update_controller.now())
-        if remaining <= 0:
+        snooze_until = self._update_controller.state.snooze_until
+        if snooze_until <= 0:
             return
+        remaining = snooze_until - self._update_controller.now()
         try:
             self._update_remind_job = self.root.after(
-                int(remaining * 1000), self._remind_snoozed_update)
+                int(max(remaining, 0.0) * 1000), self._remind_snoozed_update)
         except Exception:
             self._update_remind_job = None
 
     def _remind_snoozed_update(self):
         self._update_remind_job = None
-        result = self.update_check_result
-        if (not self.running or result is None
-                or self._update_controller is None):
+        if not self.running or self._update_controller is None:
             return
-        # 自动检查马上要跑或正在跑时交给它提示，避免同一版本提示两次
-        if (self._update_controller.checking
-                or self._update_controller.auto_check_due()):
+        if self._update_controller.checking:
+            # 在途检查结束后会按同一决策提示，避免数秒内重复
+            return
+        result = self.update_check_result
+        if result is None or not result.available:
+            # 重启后缓存丢失或只剩失败结果：到期时补查一次，
+            # 不受上次成功 24 小时限制
+            self.start_update_check(manual=False)
+            return
+        # 自动检查马上要跑时交给它提示，避免同一版本提示两次
+        if self._update_controller.auto_check_due():
             return
         decision = self._update_controller.prompt_decision(result)
         if decision == update_prompt.PROMPT_ALLOWED:
             self._show_update_prompt(result)
+
+    def _start_update_timers(self):
+        """启动时恢复自动检查与稍后提醒两条排程"""
+        self._schedule_next_update_check(UPDATE_CHECK_START_DELAY_MS)
+        self._schedule_update_reminder()
 
     def _open_update_about(self):
         self._show_settings(page=SettingsDialog.PAGE_ABOUT)
@@ -4301,7 +4329,8 @@ class TrayNotifyApp:
                 self._install_notified_phase = snapshot.phase
                 self._notify(
                     "更新已下载并通过校验",
-                    "将在 5 秒后退出并安装 " + (snapshot.version or "新版本")
+                    "将在 " + str(update_install.COUNTDOWN_SECONDS)
+                    + " 秒后退出并安装 " + (snapshot.version or "新版本")
                     + "，可在“关于”页取消。",
                     "info", source=SOURCE_UPDATE, clickable=True)
         elif snapshot.phase == update_install.PHASE_FAILED:
@@ -6790,7 +6819,7 @@ class TrayNotifyApp:
             self._notify("提示", "请在设置中启用并配置至少一个通知源（Nacos 或 Jenkins）",
                          "info")
         self.root.after(2000, self._manual_refresh)
-        self._schedule_next_update_check(UPDATE_CHECK_START_DELAY_MS)
+        self._start_update_timers()
         self._schedule_poll()
         self._ensure_theme_poll()
         print(APP_NAME + " started")

@@ -13,6 +13,7 @@
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 
@@ -121,6 +122,7 @@ class UpdateController:
         self.state = store.load()
         self.last_result = None
         self._checking = False
+        self._check_lock = threading.Lock()
 
     # ---------- 时间与节奏 ----------
 
@@ -142,18 +144,30 @@ class UpdateController:
 
     @property
     def checking(self):
-        return self._checking
+        with self._check_lock:
+            return self._checking
 
     def begin_check(self):
         """抢占检查权；已有检查在跑时返回 False，保证同一时刻最多一个。"""
-        if self._checking:
-            return False
-        self._checking = True
-        return True
+        with self._check_lock:
+            if self._checking:
+                return False
+            self._checking = True
+            return True
+
+    def abort_check(self):
+        """线程安全地放弃在途检查：不推进基准、不写状态、不产出结果。
+
+        供后台线程在无法把结果交回主线程时兜底，避免卡住检查标志或从
+        非 UI 线程写状态。
+        """
+        with self._check_lock:
+            self._checking = False
 
     def finish_check(self, result):
         """结束一次检查，成功时推进 24 小时基准并持久化。"""
-        self._checking = False
+        with self._check_lock:
+            self._checking = False
         moment = self.now()
         if result.status != update_check.STATUS_ERROR:
             self.state.last_success_at = moment

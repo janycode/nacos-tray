@@ -44,6 +44,8 @@ REASON_CHECKSUMS_INVALID = "checksums-invalid"
 REASON_HASH_MISMATCH = "hash-mismatch"
 REASON_CANCELLED = "cancelled"
 REASON_IO = "io"
+REASON_INVALID_VERSION = "invalid-version"
+REASON_UNSAFE_ASSET_NAME = "unsafe-asset-name"
 
 _CHECKSUMS_LINE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+)$")
 
@@ -163,16 +165,11 @@ def _content_length(response):
     return length if length >= 0 else None
 
 
-def _system_opener():
-    """用 ProxyHandler() 读取 Windows 系统代理设置后再访问网络。"""
-    return urllib.request.build_opener(urllib.request.ProxyHandler()).open
-
-
 def _download_to(url, path, opener, cancel, progress, phase, timeout):
     if _is_cancelled(cancel):
         raise DownloadError(REASON_CANCELLED, "已取消更新下载")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    open_url = opener or _system_opener()
+    open_url = opener or update_check.system_opener()
     received = 0
     try:
         with open_url(request, timeout=timeout) as response:
@@ -247,12 +244,33 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def _is_plain_filename(name):
+    """资产名必须是纯文件名，不能借路径分隔符逃出下载目录。"""
+    if not isinstance(name, str):
+        return False
+    if not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name:
+        return False
+    return name == os.path.basename(name)
+
+
 def _validate_assets(result):
     latest = getattr(result, "latest_version", "") or ""
     asset_name = getattr(result, "asset_name", "") or ""
     checksums_name = getattr(result, "checksums_name", "") or ""
-    if (not latest or not asset_name
-            or asset_name != update_check.exe_name_for(latest)
+    try:
+        parts = update_check.parse_version(latest)
+    except update_check.InvalidVersion:
+        raise DownloadError(
+            REASON_INVALID_VERSION,
+            "更新版本号不合法，已放弃本次更新")
+    latest = "v" + ".".join(str(part) for part in parts)
+    if not _is_plain_filename(asset_name):
+        raise DownloadError(
+            REASON_UNSAFE_ASSET_NAME,
+            "更新资产名不是纯文件名，已拒绝本次更新")
+    if (asset_name != update_check.exe_name_for(latest)
             or checksums_name != update_check.CHECKSUMS_NAME):
         raise DownloadError(
             REASON_ASSET_MISMATCH,

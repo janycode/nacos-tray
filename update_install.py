@@ -212,10 +212,6 @@ class InstallSnapshot(object):
         return self.phase in (PHASE_DOWNLOADING, PHASE_COUNTDOWN)
 
     @property
-    def downloading(self):
-        return self.phase == PHASE_DOWNLOADING
-
-    @property
     def ratio(self):
         if self.phase in (PHASE_COUNTDOWN, PHASE_RESTARTING):
             return 1.0
@@ -384,7 +380,6 @@ class UpdateInstallManager(object):
         self._task = None
         self._downloaded = None
         self._countdown = None
-        self._launched = False
         self.phase = PHASE_IDLE
         self.error = ""
         self.reason = ""
@@ -535,10 +530,5 @@ class UpdateInstallManager(object):
             self._fail(REASON_LAUNCH, message)
             self._cleanup_download()
             return False, message
-        self._launched = True
         self.phase = PHASE_RESTARTING
         return True, "更新助手已启动，应用即将退出并完成替换。"
-
-    @property
-    def launched(self):
-        return self._launched

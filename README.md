@@ -23,6 +23,7 @@ Windows 系统托盘通知工具，把多个外部系统的状态变化汇总成
 - **统一设置面板**：侧边栏按通知源分组（Nacos、Jenkins 各自的连接 / 行为 / 备注）与通用分组（常规、外观、快捷键、关于）。
 - **可配置快捷键**：刷新、切换视图、打开设置均可自定义。
 - **托盘双栏弹窗**：右键托盘图标，左栏查看 Nacos 服务、右栏查看 Jenkins 构建，点击 Jenkins 行打开构建页。
+- **自动更新**：启动与每日检查官方最新稳定版，确认后下载并校验 SHA256，5 秒倒计时后替换重启；替换失败自动恢复旧版。
 
 ## 适用版本
 
@@ -66,6 +67,8 @@ Windows 系统托盘通知工具，把多个外部系统的状态变化汇总成
 
 从 [Releases](https://github.com/janycode/nacos-tray/releases/latest) 下载最新的 `TrayNotify_vX.Y.Z.exe`，双击运行即可，无需安装 Python。
 
+exe 未做代码签名，首次运行可能被 SmartScreen 拦截，处理方式见 [SmartScreen 与完整性](#smartscreen-与完整性)。下载后可先按 [校验下载的 exe](#校验下载的-exe) 核对 SHA256。
+
 首次启动后：
 
 1. 托盘出现 Tray Notify Tool 图标。
@@ -84,6 +87,77 @@ pythonw main.py
 ```
 
 源码运行时只需要 Python 3.12 标准库，不需要安装其他运行依赖。
+
+## 自动更新
+
+发布版 exe 内置更新器：只在检查到新版本后提示，用户确认才下载，替换前还有 5 秒可取消倒计时，不会静默安装。
+
+### 检查节奏
+
+| 时机 | 行为 |
+|---|---|
+| 启动后约 3 秒 | 后台检查一次；距上次成功检查不足 24 小时则跳过 |
+| 之后每 24 小时 | 以上次成功检查的时间为基准继续检查 |
+| 设置 → 关于 → 检查更新 | 手动立即检查，不受 24 小时限制 |
+
+- 只查询官方仓库 `janycode/nacos-tray` 的最新稳定 Release；草稿、预发布、版本号无法解析、缺少必需资产的发布都不会被当作可用更新。
+- 检查走 HTTPS，并沿用 Windows 系统代理设置。
+- 检查失败不写入「上次成功检查」时间，不弹错误、不阻塞其他功能，应用照常运行。
+- 手动检查的结果只显示在「关于」页，不再额外弹通知；自动检查发现新版本时才弹提示。
+
+### 提示与回应
+
+发现新版本后，通知中心弹出一次提示，「关于」页同时显示当前版本、最新版本与更新摘要。提示有三种回应：
+
+| 回应 | 后续行为 |
+|---|---|
+| 立即更新 | 开始下载（见下） |
+| 稍后提醒 | 24 小时内不再弹出提示；随时可在「关于」页手动更新 |
+| 跳过此版本 | 直到出现更高的正式版本才再次提示 |
+
+直接关闭通知气泡等同「稍后提醒」。选择保存在 `.tray-notify/update_state.json`，重启后继续生效；想反悔可在「关于」页重新检查。
+
+### 下载与校验
+
+- 只有选择「立即更新」后才开始下载；下载在后台进行，应用在此期间照常可用，「关于」页显示进度并可取消。
+- 先取 `SHA256SUMS.txt`，再流式下载 `TrayNotify_<tag>.exe` 并计算 SHA256 与校验值比对。
+- 下载中断、文件不完整、校验值缺失或无法解析、SHA256 不匹配时，整次更新作废并删除临时文件，当前版本不受影响。
+
+### 替换与重启
+
+1. 校验通过后提示「更新已下载并通过校验」，开始 5 秒可取消倒计时。
+2. 倒计时结束，应用启动一个隐藏的临时更新助手，随后正常退出。
+3. 助手等待进程完全退出，把当前 exe 备份为 `<当前exe>.bak`，再用新版覆盖，最后启动新版并删除自己的临时文件。
+
+替换失败时，助手把 `<当前exe>.bak` 复制回原位并重新启动旧版，同时留下一次性的失败记录；旧版启动后读取并提示一次「更新失败，已恢复旧版本」，随后删除该记录。
+
+### 手动恢复旧版
+
+自动回滚只在替换瞬间失败时发生。如果新版能启动但表现异常，或需要主动退回，请：
+
+1. 右键托盘图标退出程序，确认托盘图标消失。
+2. 进入 exe 所在目录，把当前的 `TrayNotify_vX.Y.Z.exe` 改名或删除。
+3. 把 `TrayNotify_vX.Y.Z.exe.bak` 改回 `TrayNotify_vX.Y.Z.exe`。
+4. 重新运行 exe。`.tray-notify` 配置目录无需改动；如仍出现失败提示，删除其中的 `update-error.json`。
+
+旧版备份只在下次替换时被覆盖，不会自动删除。
+
+### SmartScreen 与完整性
+
+exe 没有做代码签名，第一次运行（以及每次更新后首次运行）Windows 可能弹出 SmartScreen「Windows 已保护你的电脑」：
+
+1. 确认文件来自官方 Releases 页面。
+2. 点击「更多信息」→「仍要运行」。
+
+完整性依赖 HTTPS 与 SHA256 校验，而不是数字签名。需要自行核对时见 [校验下载的 exe](#校验下载的-exe)。
+
+### 首次升级仍需手动
+
+`v2.2.0` 是第一个内置更新器的版本：从更早的版本升级到 `v2.2.0` 必须手动下载替换一次，旧版本本身不会检查更新。从 `v2.2.0` 起，后续版本才能自动发现并安装。
+
+### 源码模式
+
+`python main.py` / `pythonw main.py` 只做版本检查，不下载、不替换，点击「立即更新」会明确提示源码模式无法更新。自动更新只对发布版 exe 生效。
 
 ## 使用指南
 
@@ -154,7 +228,7 @@ pythonw main.py
 | 常规 | 开机自动启动 |
 | 外观 | 主题模式、配色预设、自定义颜色、气泡样式、视图模式、卡片样式、表格样式 |
 | 快捷键 | 刷新、切换表格/卡片、打开设置；支持捕获、清空、冲突提示和恢复默认 |
-| 关于 | 版本、通知源、作者、邮箱与更新记录 |
+| 关于 | 版本、运行方式、通知源、作者、邮箱、检查更新与更新记录 |
 
 **外观设置**
 
@@ -185,6 +259,8 @@ pythonw main.py
 | `.tray-notify/notes.json` | Nacos IP 与 Jenkins Job 备注 |
 | `.tray-notify/dnd.json` | 按来源分开的免打扰列表 |
 | `.tray-notify/jenkins_state.json` | Jenkins 构建基线与已通知提交 |
+| `.tray-notify/update_state.json` | 上次成功检查时间、稍后提醒截止时间、已跳过版本 |
+| `.tray-notify/update-error.json` | 更新助手替换失败的临时记录，旧版启动时读取并删除 |
 
 - 配置随 exe 移动：换电脑或换目录时，把 `.tray-notify` 一起带走即可；旧版 `.nacos-tray` 会在首次启动时自动迁移。
 - 启动时会自动识别本机 IP 并写入备注。
@@ -205,11 +281,21 @@ python -m PyInstaller --noconfirm --clean TrayNotify_v2.0.spec
 pyinstaller --noconfirm --clean --onefile --windowed --name TrayNotify_v2.0 --icon nacos.ico --add-data "nacos.ico;." main.py
 ```
 
+本地打包产物名与版本无关，仅供自测；正式发布由下面的工作流按标签生成 `TrayNotify_<tag>.exe`。
+
 ## 自动发布
 
 仓库已配置标签触发的 Release 工作流：`.github/workflows/release.yml`。
 
-发布新版本：
+### 版本与资产契约
+
+- 正式标签固定为 `vMAJOR.MINOR.PATCH`，不接受预发布或带后缀的版本（客户端只认正式版本）。
+- Release 必须同时包含两个资产，缺一不可：
+  - `TrayNotify_<tag>.exe`，例如 `TrayNotify_v2.2.0.exe`
+  - `SHA256SUMS.txt`，至少包含该 exe 一行 SHA256
+- 客户端只从 `janycode/nacos-tray` 的 latest 正式 Release 更新；草稿、预发布、版本号无法解析、缺少任一资产或下载地址不是 HTTPS 的发布都不会被安装。
+
+### 发布步骤
 
 1. 更新 `main.py` 中的 `APP_VERSION` 和 `CHANGELOG`，版本使用 `vMAJOR.MINOR.PATCH`。
 2. 提交并推送 `main`。
@@ -220,14 +306,33 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-工作流会先运行单元测试并校验标签、`APP_VERSION` 与 `CHANGELOG` 首项一致，任何一项不通过都不会发布。通过后在 Windows runner 上构建单文件 exe，生成 `SHA256SUMS.txt`，创建 GitHub Release 并上传 `TrayNotify_vX.Y.Z.exe` 与 `SHA256SUMS.txt`（先以草稿创建，资产齐全后才发布为正式版）。更新说明继续从 `CHANGELOG` 提取。
+### 发布门禁
 
-校验下载的 exe：
+工作流按顺序执行，任何一步失败都不会发布：
+
+1. `python -m unittest -v`：单元测试必须全部通过。
+2. `python .github/scripts/release_contract.py check --tag <tag>`：标签必须是规范的 `vMAJOR.MINOR.PATCH`，且 **标签 = `APP_VERSION` = `CHANGELOG` 首项版本 = 资产名 `TrayNotify_<tag>.exe`**。
+3. 在 Windows runner 上构建单文件 exe，生成 `SHA256SUMS.txt` 并立即复核（`release_contract.py verify`）。
+4. 先以草稿创建 Release，两个资产都上传成功后才发布为正式版并标记 latest。
+
+更新说明从 `CHANGELOG` 首项提取，因此 `CHANGELOG` 第一项必须对应当前 `APP_VERSION`，并在第二列写出 exe 资产名。
+
+### 校验下载的 exe
+
+把 exe 与 `SHA256SUMS.txt` 放在同一目录，任选一种方式：
 
 ```bash
+# 仓库脚本（同时校验格式与文件是否存在）
 python .github/scripts/release_contract.py verify SHA256SUMS.txt
-# 或 Git Bash: sha256sum -c SHA256SUMS.txt
+
+# Git Bash
+sha256sum -c SHA256SUMS.txt
+
+# PowerShell / cmd（手动比对输出与 SHA256SUMS.txt 中对应行）
+certutil -hashfile TrayNotify_vX.Y.Z.exe SHA256
 ```
+
+算出的 SHA256 与 `SHA256SUMS.txt` 中对应行不一致，说明文件被篡改或下载不完整，请重新下载。
 
 ## 项目结构
 
@@ -240,10 +345,15 @@ python .github/scripts/release_contract.py verify SHA256SUMS.txt
 | `jenkins_client.py` | Jenkins REST 客户端，递归 Job 发现、构建信息与提交筛选 |
 | `jenkins_monitor.py` | Jenkins 独立轮询线程、基线、事件与降级 |
 | `notifier.py` | 通知中心与三种自绘气泡，跟随主题语义色，尖角指向托盘图标 |
+| `update_check.py` | 查询官方最新稳定 Release，解析版本与资产契约，产出检查结果 |
+| `update_prompt.py` | 24 小时检查节奏、稍后 / 跳过抑制与安装入口 |
+| `update_download.py` | 后台下载 exe 与 SHA256SUMS，流式校验失败即丢弃临时文件 |
+| `update_install.py` | 安装门禁、5 秒倒计时、临时更新助手备份替换与回滚 |
 | `tray.py` / `tray_v2.py` | Win32 系统托盘实现（v2 含图标矩形查询） |
 | `TrayNotify_v2.0.spec` | 当前版本 PyInstaller 打包配置 |
 | `.github/workflows/release.yml` | 标签触发的自动构建与发布 |
 | `.github/scripts/release_contract.py` | 版本一致性门禁与 SHA256SUMS 生成/复核 |
+| `.github/scripts/release_notes.py` | 从 `CHANGELOG` 首项生成 Release 说明 |
 | `docs/adr/` | 架构决策记录 |
 | `GLOSSARY.md` | 领域术语表 |
 
@@ -266,6 +376,21 @@ A: 设置 → 行为 → 开机自动启动。程序会写入 `HKCU\Software\Mic
 
 **Q: exe 为什么有十几 MB？**
 A: PyInstaller 单文件模式内置了 Python 运行时和 Tcl/Tk，因此体积较大，但无需额外安装环境。
+
+**Q: 运行时被 SmartScreen 拦截了？**
+A: exe 未做代码签名，Windows 会提示「Windows 已保护你的电脑」。确认来自官方 Releases 后，点击「更多信息」→「仍要运行」；也可先按上面的方式核对 SHA256。
+
+**Q: 更新后想退回旧版？**
+A: 退出程序后，把 `TrayNotify_vX.Y.Z.exe.bak` 改名回 `TrayNotify_vX.Y.Z.exe` 覆盖当前文件即可，详见 [手动恢复旧版](#手动恢复旧版)。
+
+**Q: 为什么源码运行不能自动更新？**
+A: 源码模式没有可替换的单文件 exe，只有版本检查；要自动更新请使用发布版 exe。
+
+**Q: 点了「跳过此版本」还能再收到提示吗？**
+A: 能。只有出现比被跳过版本更高的正式版本时才会再次提示；想立刻重新评估，可在「关于」页点「检查更新」。
+
+**Q: 更新会丢配置吗？**
+A: 不会。配置在 exe 同级的 `.tray-notify` 目录，替换的只是 exe 本身。
 
 ## 作者
 

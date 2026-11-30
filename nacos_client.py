@@ -29,14 +29,19 @@ def set_log_enabled(enabled):
 
 class NacosClient:
     def __init__(self, ip, port=8848, username="nacos", password="nacos", namespace="",
-                 cluster_name="ShenZhen"):
+                 cluster_name="ShenZhen", context_path=""):
         self.ip = ip
         self.port = port
         self.username = username
         self.password = password
         self.namespace = namespace
         self.cluster_name = cluster_name
-        self.base_url = f"http://{ip}:{port}/v3"
+        context_path = (context_path or "").strip()
+        context = "/" + context_path.strip("/") if context_path else ""
+        self.base_url = f"http://{ip}:{port}{context}/v3"
+        self._base_urls = [self.base_url]
+        if not context:
+            self._base_urls.append(f"http://{ip}:{port}/nacos/v3")
         self.token = None
         self.token_expire_time = 0
         self._request_lock = threading.Lock()
@@ -46,31 +51,40 @@ class NacosClient:
         return self.token is not None and time.time() < self.token_expire_time
 
     def login(self):
-        log(f"Logging in to {self.base_url}/auth/user/login")
-        log(f"Username: {self.username}")
-        url = f"{self.base_url}/auth/user/login"
         data = urllib.parse.urlencode({
             "username": self.username,
             "password": self.password
         }).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method="POST")
-        req.add_header("Content-Type", "application/x-www-form-urlencoded")
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                resp_body = resp.read().decode("utf-8")
-                log(f"Login response status: {resp.status}")
-                log(f"Login response body: {resp_body}")
-                result = json.loads(resp_body)
-                self.token = result.get("accessToken", "")
+        last_error = None
+        for base_url in self._base_urls:
+            self.base_url = base_url
+            url = f"{self.base_url}/auth/user/login"
+            log(f"Logging in to {url}")
+            req = urllib.request.Request(url, data=data, method="POST")
+            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+                token = result.get("accessToken", "")
+                if not token:
+                    last_error = ValueError("login response did not include accessToken")
+                    break
                 expire_seconds = result.get("tokenTtl", 1200)
+                self.token = token
                 self.token_expire_time = time.time() + int(expire_seconds)
-                log(f"Token obtained: {self.token[:30]}... (TTL: {expire_seconds}s)")
+                log(f"Login succeeded (TTL: {expire_seconds}s)")
                 return True
-        except Exception as e:
-            log(f"Login failed: {e}")
-            self.token = None
-            self.token_expire_time = 0
-            return False
+            except urllib.error.HTTPError as e:
+                last_error = e
+                e.close()
+                if e.code == 404 and base_url != self._base_urls[-1]:
+                    continue
+            except Exception as e:
+                last_error = e
+        log(f"Login failed: {last_error}")
+        self.token = None
+        self.token_expire_time = 0
+        return False
 
     def ensure_login(self):
         if not self.is_token_valid():
@@ -109,7 +123,7 @@ class NacosClient:
         self._add_auth(req)
         if content_type:
             req.add_header("Content-Type", content_type)
-        log(f"  Headers: accessToken={self.token[:20] if self.token else "None"}...")
+        log("  Auth header attached" if self.token else "  Auth header missing")
 
         with self._request_lock:
             elapsed = time.time() - self._last_request_time
@@ -151,7 +165,7 @@ class NacosClient:
         }
         if self.namespace:
             params["namespaceId"] = self.namespace
-        return self._request("GET", "/console/ns/service/list", params=params)
+        return self._request("GET", "/admin/ns/service/list", params=params)
 
     def get_instance_list(self, service_name, group_name="DEFAULT_GROUP", cluster_name=None):
         if cluster_name is None:
@@ -166,7 +180,7 @@ class NacosClient:
         }
         if self.namespace:
             params["namespaceId"] = self.namespace
-        return self._request("GET", "/console/ns/instance/list", params=params)
+        return self._request("GET", "/admin/ns/instance/list", params=params)
 
     def update_instance_status(self, service_name, ip, port, enabled=True,
                               cluster_name=None, group_name="DEFAULT_GROUP",
@@ -189,13 +203,14 @@ class NacosClient:
         if self.namespace:
             params["namespaceId"] = self.namespace
         body = urllib.parse.urlencode(params).encode("utf-8")
-        return self._request("PUT", "/console/ns/instance", data=body,
+        return self._request("PUT", "/admin/ns/instance", data=body,
                            content_type="application/x-www-form-urlencoded")
 
     def get_all_services_with_status(self):
         log("=== Getting all services with status ===")
         service_list_data = self.get_service_list(page_size=500)
-        services = service_list_data.get("data", {}).get("pageItems", [])
+        service_data = service_list_data.get("data", {})
+        services = service_data.get("pageItems", []) if isinstance(service_data, dict) else []
         log(f"Found {len(services)} services")
         result = []
         if not services:
@@ -205,7 +220,13 @@ class NacosClient:
             service_name = item.get("name", "")
             try:
                 instance_data = self.get_instance_list(service_name)
-                hosts = instance_data.get("data", {}).get("pageItems", [])
+                instance_payload = instance_data.get("data", [])
+                if isinstance(instance_payload, dict):
+                    hosts = instance_payload.get("pageItems", [])
+                elif isinstance(instance_payload, list):
+                    hosts = instance_payload
+                else:
+                    hosts = []
                 log(f"  {service_name}: {len(hosts)} instances")
                 partial = []
                 for host in hosts:
@@ -224,12 +245,21 @@ class NacosClient:
                 return partial
             except Exception as e:
                 print(f"Get {service_name} instances failed: {e}")
-                return []
+                return None
 
+        failed = 0
         with ThreadPoolExecutor(max_workers=min(_INSTANCE_WORKERS, len(services))) as executor:
             futures = {executor.submit(_fetch_instances, item): item for item in services}
             for future in as_completed(futures):
-                result.extend(future.result() or [])
+                partial = future.result()
+                if partial is None:
+                    failed += 1
+                else:
+                    result.extend(partial)
 
+        if failed == len(services):
+            raise RuntimeError("All Nacos instance list requests failed")
+        if failed:
+            log(f"Warning: {failed}/{len(services)} instance list requests failed")
         log(f"Total: {len(result)} instances")
         return result

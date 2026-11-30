@@ -28,7 +28,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.1"
+APP_VERSION = "v2.2"
 
 SOURCE_NACOS = "nacos"
 SOURCE_JENKINS = "jenkins"
@@ -203,7 +203,22 @@ CARD_FIELD_LABELS = [
     ("note", "备注名"),
     ("dnd", "免打扰标记"),
 ]
+JENKINS_CARD_FIELD_LABELS = [
+    ("build", "构建号"),
+    ("branch", "分支"),
+    ("start", "开始时间"),
+    ("end", "结束时间"),
+    ("duration", "用时"),
+    ("note", "备注名"),
+    ("dnd", "免打扰标记"),
+]
+JENKINS_UNGROUPED = "未分组"
 CHANGELOG = [
+    ("v2.2", "TrayNotify_v2.2.exe", [
+        "Jenkins 新增卡片视图：按文件夹分组展示构建任务，与 Nacos 共用视图模式",
+        "外观设置新增 Jenkins 卡片字段配置，名称字号等设置两个来源共用",
+        "搜索同时匹配 Jenkins 任务名、备注、项目与分支",
+    ]),
     ("v2.1", "TrayNotify_v2.1.exe", [
         "构建环境按分支识别（main/master=生产，test=测试）",
         "首页来源地址完整展示，不再截断",
@@ -525,6 +540,11 @@ class SettingsDialog:
         self._card_field_vars = {
             field: tk.BooleanVar(value=bool(fields.get(field, default)))
             for field, default in config.DEFAULT_CARD_FIELDS.items()
+        }
+        jenkins_fields = self.base_cfg.get("jenkins_card_fields") or {}
+        self._jenkins_card_field_vars = {
+            field: tk.BooleanVar(value=bool(jenkins_fields.get(field, default)))
+            for field, default in config.DEFAULT_JENKINS_CARD_FIELDS.items()
         }
         row_height = self.base_cfg.get("table_row_height", "normal")
         if row_height not in TABLE_ROW_HEIGHTS:
@@ -852,15 +872,21 @@ class SettingsDialog:
         caption("密度")
         self._segmented(inner, [("compact", "紧凑"), ("normal", "标准"), ("comfortable", "宽松")],
                         self._card_density_var)
-        caption("服务名字号")
+        caption("名称字号")
         self._segmented(inner, [("small", "小"), ("normal", "标准"), ("large", "大"), ("xlarge", "特大")],
                         self._card_name_size_var)
-        caption("显示字段")
+        caption("Nacos 卡片字段")
         fields_wrap = tk.Frame(inner, bg=COLORS["bg_main"])
         fields_wrap.pack(fill=tk.X, pady=(0, sp_sm))
         for field, label in CARD_FIELD_LABELS:
             self._check_button(fields_wrap, label,
                                self._card_field_vars[field]).pack(side=tk.LEFT, padx=(0, sp_md))
+        caption("Jenkins 卡片字段")
+        jenkins_fields_wrap = tk.Frame(inner, bg=COLORS["bg_main"])
+        jenkins_fields_wrap.pack(fill=tk.X, pady=(0, sp_sm))
+        for field, label in JENKINS_CARD_FIELD_LABELS:
+            self._check_button(jenkins_fields_wrap, label,
+                               self._jenkins_card_field_vars[field]).pack(side=tk.LEFT, padx=(0, sp_md))
 
         self._section(inner, "表格")
         caption("行高")
@@ -1815,6 +1841,8 @@ class SettingsDialog:
         self._card_name_size_var.set("normal")
         for var in self._card_field_vars.values():
             var.set(True)
+        for field, default in config.DEFAULT_JENKINS_CARD_FIELDS.items():
+            self._jenkins_card_field_vars[field].set(default)
         self._table_row_height_var.set("normal")
         self._table_striped_var.set(True)
         self._notify_style_var.set(notifier_mod.STYLE_DEFAULT)
@@ -2034,6 +2062,8 @@ class SettingsDialog:
             "card_name_size": self._card_name_size_var.get(),
             "card_fields": {field: bool(var.get())
                             for field, var in self._card_field_vars.items()},
+            "jenkins_card_fields": {field: bool(var.get())
+                                    for field, var in self._jenkins_card_field_vars.items()},
             "table_row_height": self._table_row_height_var.get(),
             "table_striped": bool(self._table_striped_var.get()),
             "shortcuts": {action: _normalize_shortcut(var.get())
@@ -3201,6 +3231,14 @@ class TrayNotifyApp:
         self._hover_service = None
         self._hover_table_item = None
         self._cards_compact = False
+        self._jenkins_cards_canvas = None
+        self._jenkins_cards_frame = None
+        self._jenkins_cards_window = None
+        self._jenkins_card_states = {}
+        self._jenkins_card_order = []
+        self._jenkins_card_cols = 0
+        self._jenkins_cards_compact = False
+        self._jenkins_cards_empty = None
         self._quick_pending = set()
         self._pending_dots_job = None
         self._pending_dot_phase = 0
@@ -3919,7 +3957,12 @@ class TrayNotifyApp:
         if not self.root:
             return
         if self._source == SOURCE_JENKINS:
-            self._update_jenkins_table()
+            search_text = getattr(self, "_search_var", None)
+            search_lower = search_text.get().strip().lower() if search_text else ""
+            if self._view_mode == "card":
+                self._update_jenkins_cards(search_lower)
+            else:
+                self._update_jenkins_table()
             return
         if self._view_mode == "card":
             if not self._cards_canvas:
@@ -4376,9 +4419,11 @@ class TrayNotifyApp:
         from tkinter import ttk
         container = ttk.Frame(self._list_frame)
         self._jenkins_container = container
-        self._jenkins_tree = None
-        self._jenkins_rows = {}
-        self._build_jenkins_table(container)
+        self._reset_jenkins_view_state()
+        if self._view_mode == "card":
+            self._build_jenkins_card_view(container)
+        else:
+            self._build_jenkins_table(container)
 
     def _build_jenkins_table(self, parent=None):
         import tkinter as tk
@@ -4417,6 +4462,315 @@ class TrayNotifyApp:
         tree.bind("<Button-3>", self._on_jenkins_context_menu)
         self._jenkins_tree = tree
         self._update_jenkins_table()
+
+    def _reset_jenkins_view_state(self):
+        self._jenkins_tree = None
+        self._jenkins_rows = {}
+        self._jenkins_cards_canvas = None
+        self._jenkins_cards_frame = None
+        self._jenkins_cards_window = None
+        self._jenkins_card_states = {}
+        self._jenkins_card_order = []
+        self._jenkins_card_cols = 0
+        self._jenkins_cards_compact = False
+        self._jenkins_cards_empty = None
+
+    def _jenkins_card_fields(self):
+        fields = dict(config.DEFAULT_JENKINS_CARD_FIELDS)
+        stored = self.cfg.get("jenkins_card_fields")
+        if isinstance(stored, dict):
+            for key in fields:
+                fields[key] = bool(stored.get(key, fields[key]))
+        return fields
+
+    def _build_jenkins_card_view(self, parent=None):
+        import tkinter as tk
+        list_frame = parent or self._list_frame
+        sp_sm = theme_mod.SPACING_SCALE[1]
+        canvas = tk.Canvas(list_frame, bg=COLORS["bg_main"], highlightthickness=0, bd=0,
+                           yscrollincrement=20)
+        scrollbar = ThinScrollbar(list_frame, canvas)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), pady=(4, 0))
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        inner = tk.Frame(canvas, bg=COLORS["bg_main"])
+        window_id = canvas.create_window((0, 0), window=inner, anchor=tk.NW)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", self._on_jenkins_cards_resize)
+        self._jenkins_cards_canvas = canvas
+        self._jenkins_cards_window = window_id
+        self._jenkins_cards_frame = inner
+        empty = tk.Frame(inner, bg=COLORS["bg_main"])
+        empty.grid(row=0, column=0, columnspan=3, pady=24)
+        empty_label = tk.Label(empty, text="", bg=COLORS["bg_main"],
+                               fg=COLORS["text_secondary"], font=theme_mod.font("body"))
+        empty_label.pack()
+        empty_refresh = tk.Label(empty, text="刷新", bg=COLORS["bg_main"],
+                                 fg=COLORS["primary"],
+                                 font=theme_mod.font("secondary", True), cursor="hand2")
+        empty_refresh.pack(pady=(sp_sm, 0))
+        empty_refresh.bind("<Button-1>", lambda e: self._on_refresh_click())
+        self._jenkins_cards_empty = {"frame": empty, "label": empty_label,
+                                     "refresh": empty_refresh}
+        self._update_jenkins_cards()
+
+    def _on_jenkins_cards_resize(self, event):
+        if not self._jenkins_cards_canvas or not self._jenkins_cards_window:
+            return
+        try:
+            self._jenkins_cards_canvas.itemconfigure(self._jenkins_cards_window, width=event.width)
+            min_width = self._card_min_width()
+            fit = max(1, event.width // min_width)
+            setting = self.cfg.get("card_columns", "auto")
+            if setting == "auto":
+                cols = min(3, fit)
+            else:
+                try:
+                    cols = int(setting)
+                except (TypeError, ValueError):
+                    cols = 1
+                cols = max(1, min(3, cols))
+            compact = (event.width // max(1, cols)) < 340
+            changed = cols != self._jenkins_card_cols or compact != self._jenkins_cards_compact
+            self._jenkins_card_cols = cols
+            self._jenkins_cards_compact = compact
+            if changed:
+                self._layout_jenkins_cards()
+                self._update_window()
+        except Exception:
+            pass
+
+    def _layout_jenkins_cards(self):
+        if not self._jenkins_cards_frame:
+            return
+        cols = max(1, self._jenkins_card_cols)
+        for c in range(3):
+            self._jenkins_cards_frame.grid_columnconfigure(
+                c, weight=1 if c < cols else 0,
+                uniform="jcards" if c < cols else "")
+        for idx, name in enumerate(self._jenkins_card_order):
+            state = self._jenkins_card_states.get(name)
+            if state:
+                state["frame"].grid(row=idx // cols, column=idx % cols,
+                                    sticky="nsew", padx=6, pady=6)
+
+    def _ensure_jenkins_card(self, group):
+        import tkinter as tk
+        state = self._jenkins_card_states.get(group)
+        if state:
+            return state
+        card = tk.Frame(self._jenkins_cards_frame, bg=COLORS["bg_card"],
+                        highlightbackground=COLORS["separator"], highlightthickness=1)
+        head = tk.Frame(card, bg=COLORS["bg_card"])
+        head.pack(fill=tk.X, padx=10, pady=(8, 0))
+        title = tk.Label(head, text=group, bg=COLORS["bg_card"], fg=COLORS["text_primary"],
+                         font=("Microsoft YaHei UI", self._card_name_size(), "bold"),
+                         anchor=tk.W, justify=tk.LEFT, wraplength=300)
+        title.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        sub = tk.Label(card, text="", bg=COLORS["bg_card"], fg=COLORS["text_secondary"],
+                       font=("Microsoft YaHei UI", 8), anchor=tk.W,
+                       justify=tk.LEFT, wraplength=300)
+        sub.pack(fill=tk.X, padx=10, pady=(0, 4))
+        line = tk.Frame(card, bg=COLORS["separator"], height=1)
+        line.pack(fill=tk.X, padx=10)
+        rows = tk.Frame(card, bg=COLORS["bg_card"])
+        rows.pack(fill=tk.X, padx=2, pady=(2, 8))
+        state = {"frame": card, "title": title, "sub": sub, "line": line, "rows": rows,
+                 "rows_map": {}, "order": []}
+        self._jenkins_card_states[group] = state
+        for w in (card, head, title, sub, line, rows):
+            w.bind("<Button-3>", lambda e, g=group: self._show_jenkins_card_menu(e, g, None))
+            self._bind_card_border_hover(w, card)
+        return state
+
+    def _create_jenkins_card_row(self, state, group, job):
+        import tkinter as tk
+        row = tk.Frame(state["rows"], bg=COLORS["bg_card"], cursor="hand2")
+        dot = tk.Label(row, text="●", bg=COLORS["bg_card"],
+                       font=("Microsoft YaHei UI", 8), width=2)
+        dot.pack(side=tk.LEFT)
+        name = tk.Label(row, text="", bg=COLORS["bg_card"], fg=COLORS["text_primary"],
+                        font=("Microsoft YaHei UI", 9), anchor=tk.W)
+        name.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        info = tk.Label(row, text="", bg=COLORS["bg_card"], fg=COLORS["text_secondary"],
+                        font=("Microsoft YaHei UI", 8), anchor=tk.E)
+        info.pack(side=tk.RIGHT, padx=(8, 0))
+        row.pack(fill=tk.X, pady=1)
+        row_state = {"row": row, "dot": dot, "name": name, "info": info, "job": job,
+                     "base_bg": COLORS["bg_card"], "hovered": False}
+        for w in (row, dot, name, info):
+            w.bind("<Enter>", lambda e, rs=row_state: self._jenkins_row_enter(rs), add="+")
+            w.bind("<Leave>", lambda e, rs=row_state: self._jenkins_row_leave(rs), add="+")
+            self._bind_card_border_hover(w, state["frame"])
+        for w in (row, dot, name, info):
+            w.bind("<Button-1>", lambda e, rs=row_state: self._open_jenkins_build(rs["job"]))
+            w.bind("<Button-3>",
+                   lambda e, g=group, rs=row_state: self._show_jenkins_card_menu(e, g, rs["job"]))
+        return row_state
+
+    def _paint_jenkins_row(self, row, color):
+        for widget in (row["row"], row["dot"], row["name"], row["info"]):
+            widget.configure(bg=color)
+
+    def _jenkins_row_enter(self, row):
+        if row["hovered"]:
+            return
+        row["hovered"] = True
+        self._paint_jenkins_row(row, COLORS["bg_hover"])
+
+    def _jenkins_row_leave(self, row):
+        if self._pointer_in_widget(row["row"]):
+            return
+        if not row["hovered"]:
+            return
+        row["hovered"] = False
+        self._paint_jenkins_row(row, row.get("base_bg", COLORS["bg_card"]))
+
+    def _update_jenkins_card_row(self, row, job, fields=None):
+        if fields is None:
+            fields = self._jenkins_card_fields()
+        if job.get("building"):
+            color = COLORS["warning"]
+        elif job.get("success"):
+            color = COLORS["online"]
+        elif job.get("failure"):
+            color = COLORS["offline"]
+        else:
+            color = COLORS["text_secondary"]
+        muted = job.get("name") in (self.dnd.get("jenkins") or {})
+        if muted:
+            color = COLORS["text_secondary"]
+        name = str(job.get("name") or "")
+        alias = (self.notes.get("jenkins") or {}).get(name, "")
+        display = alias or name.rsplit("/", 1)[-1] or name
+        if fields["dnd"] and muted:
+            display = "[勿扰] " + display
+        row["job"] = job
+        row["dot"].configure(fg=color)
+        row["name"].configure(text=display, fg=color)
+        number = job.get("number") or 0
+        timestamp = job.get("timestamp") or 0
+        duration = job.get("duration") or 0
+        parts = []
+        if fields["build"] and number:
+            parts.append("#" + str(number))
+        if fields["branch"] and job.get("branch") and job.get("branch") != "-":
+            parts.append(str(job.get("branch")))
+        if fields["start"] and timestamp and not self._jenkins_cards_compact:
+            parts.append(format_timestamp(timestamp))
+        if fields["end"] and timestamp and not job.get("building") and not self._jenkins_cards_compact:
+            parts.append(format_timestamp(timestamp + duration) if duration
+                            else format_timestamp(timestamp))
+        if fields["duration"] and not job.get("building") and timestamp and duration:
+            parts.append(format_duration(duration))
+        row["info"].configure(text="  ·  ".join(parts))
+
+    def _sync_jenkins_card(self, group, jobs):
+        state = self._ensure_jenkins_card(group)
+        total = len(jobs)
+        failures = sum(1 for j in jobs if j.get("failure"))
+        state["sub"].configure(text=str(total) + " 个任务  ·  " + str(failures) + " 个失败",
+                               fg=COLORS["offline"] if failures else COLORS["text_secondary"])
+        fields = self._jenkins_card_fields()
+        seen = set()
+        ordered_keys = []
+        for job in jobs:
+            key = str(job.get("name") or "")
+            seen.add(key)
+            ordered_keys.append(key)
+            row = state["rows_map"].get(key)
+            if row is None:
+                row = self._create_jenkins_card_row(state, group, job)
+                state["rows_map"][key] = row
+            self._update_jenkins_card_row(row, job, fields)
+        for key in list(state["rows_map"]):
+            if key not in seen:
+                state["rows_map"].pop(key)["row"].destroy()
+        for idx, key in enumerate(ordered_keys):
+            row = state["rows_map"].get(key)
+            if not row:
+                continue
+            base = COLORS["bg_row_alt"] if idx % 2 == 1 else COLORS["bg_card"]
+            row["base_bg"] = base
+            if not row["hovered"]:
+                self._paint_jenkins_row(row, base)
+        if ordered_keys != state["order"]:
+            state["order"] = ordered_keys
+            for key in ordered_keys:
+                row = state["rows_map"].get(key)
+                if row:
+                    row["row"].pack_forget()
+                    row["row"].pack(fill=tk.X, pady=1)
+
+    def _jenkins_group_jobs(self, search_lower):
+        groups = {}
+        order = []
+        showing = 0
+        for job in self.jenkins_jobs:
+            name = str(job.get("name") or "")
+            alias = (self.notes.get("jenkins") or {}).get(name, "")
+            project = str(job.get("project") or "").strip()
+            branch = str(job.get("branch") or "").strip()
+            haystack = " ".join([name, alias, project, branch]).lower()
+            if search_lower and search_lower not in haystack:
+                continue
+            group = name.rsplit("/", 1)[0] if "/" in name else JENKINS_UNGROUPED
+            if group not in groups:
+                groups[group] = []
+                order.append(group)
+            groups[group].append(job)
+            showing += 1
+        ordered = sorted(order, key=lambda g: g.lower())
+        return [(group, groups[group]) for group in ordered], showing
+
+    def _update_jenkins_cards(self, search_lower=""):
+        if not self._jenkins_cards_frame:
+            return
+        groups, showing = self._jenkins_group_jobs(search_lower)
+        configured = bool(self.jenkins_cfg.get("url"))
+        empty = self._jenkins_cards_empty
+        if empty:
+            if not configured:
+                text = "Jenkins 未配置，请在设置 → 通知源 → Jenkins 中填写连接"
+            elif self._jenkins_status.get("state") == "error":
+                text = "Jenkins 连接失败，点击刷新重试"
+            elif search_lower:
+                text = "没有匹配的任务"
+            else:
+                text = "暂无构建任务"
+            empty["label"].configure(text=text)
+            empty["refresh"].pack(pady=(theme_mod.SPACING_SCALE[1], 0))
+        names = []
+        for group, jobs in groups:
+            names.append(group)
+            self._sync_jenkins_card(group, jobs)
+        for group in list(self._jenkins_card_states):
+            if group not in names:
+                self._jenkins_card_states.pop(group)["frame"].destroy()
+        if names != self._jenkins_card_order or not self._jenkins_card_cols:
+            self._jenkins_card_order = names
+            self._layout_jenkins_cards()
+        if empty:
+            if names:
+                empty["frame"].grid_remove()
+            else:
+                empty["frame"].grid()
+        self._render_jenkins_status(showing, search_lower)
+
+    def _show_jenkins_card_menu(self, event, group, job):
+        if not job:
+            return
+        muted = job.get("name") in (self.dnd.get("jenkins") or {})
+        items = [
+            ("打开构建", lambda: self._open_jenkins_build(job), True),
+            ("最近提交历史", lambda: self._show_commit_history(job), True),
+            ("取消免打扰" if muted else "免打扰",
+             lambda: self._toggle_jenkins_dnd(job.get("name")), True),
+            ("管理备注...", lambda: self._show_settings(
+                page=SettingsDialog.PAGE_JENKINS_NOTES), True),
+            ("刷新", self._on_refresh_click, True),
+        ]
+        self._open_items_menu(items, event.x_root, event.y_root)
 
     def _update_jenkins_table(self):
         tree = self._jenkins_tree
@@ -4480,39 +4834,42 @@ class TrayNotifyApp:
             for name in selected:
                 if name in alive:
                     tree.selection_set(name)
-            failures = sum(1 for job in self.jenkins_jobs if job.get("failure"))
-            configured = bool(self.jenkins_cfg.get("url"))
-            if self._status_var:
-                if not configured:
-                    text = "Jenkins 未配置，请在设置 → 通知源 → Jenkins 中填写连接"
-                else:
-                    text = "共 " + str(len(self.jenkins_jobs)) + " 个任务，" + str(failures) + " 个失败"
-                    if search_lower and showing != len(self.jenkins_jobs):
-                        text += "（显示 " + str(showing) + " 个）"
-                    if self._jenkins_status.get("state") == "error":
-                        text += " · 连接异常"
-                    elif self._jenkins_status.get("polled_at"):
-                        text += " · 更新于 " + self._jenkins_status["polled_at"][-8:]
-                self._status_var.set(text)
-            if configured:
-                self._render_status_metrics([(str(len(self.jenkins_jobs)), "任务"),
-                                             (str(failures), "失败")])
-            else:
-                self._render_status_metrics([])
-            if hasattr(self, "_status_dot"):
-                if not configured:
-                    self._status_dot.configure(fg=COLORS["text_secondary"])
-                elif self._jenkins_status.get("state") == "error":
-                    self._status_dot.configure(fg=COLORS["warning"])
-                elif failures:
-                    self._status_dot.configure(fg=COLORS["offline"])
-                elif self.jenkins_jobs:
-                    self._status_dot.configure(fg=COLORS["online"])
-                else:
-                    self._status_dot.configure(fg=COLORS["text_secondary"])
-            self._sync_jenkins_dots()
+            self._render_jenkins_status(showing, search_lower)
         except Exception as exc:
             print("Update jenkins table error: " + str(exc))
+
+    def _render_jenkins_status(self, showing=0, search_lower=""):
+        failures = sum(1 for job in self.jenkins_jobs if job.get("failure"))
+        configured = bool(self.jenkins_cfg.get("url"))
+        if self._status_var:
+            if not configured:
+                text = "Jenkins 未配置，请在设置 → 通知源 → Jenkins 中填写连接"
+            else:
+                text = "共 " + str(len(self.jenkins_jobs)) + " 个任务，" + str(failures) + " 个失败"
+                if search_lower and showing != len(self.jenkins_jobs):
+                    text += "（显示 " + str(showing) + " 个）"
+                if self._jenkins_status.get("state") == "error":
+                    text += " · 连接异常"
+                elif self._jenkins_status.get("polled_at"):
+                    text += " · 更新于 " + self._jenkins_status["polled_at"][-8:]
+            self._status_var.set(text)
+        if configured:
+            self._render_status_metrics([(str(len(self.jenkins_jobs)), "任务"),
+                                         (str(failures), "失败")])
+        else:
+            self._render_status_metrics([])
+        if hasattr(self, "_status_dot"):
+            if not configured:
+                self._status_dot.configure(fg=COLORS["text_secondary"])
+            elif self._jenkins_status.get("state") == "error":
+                self._status_dot.configure(fg=COLORS["warning"])
+            elif failures:
+                self._status_dot.configure(fg=COLORS["offline"])
+            elif self.jenkins_jobs:
+                self._status_dot.configure(fg=COLORS["online"])
+            else:
+                self._status_dot.configure(fg=COLORS["text_secondary"])
+        self._sync_jenkins_dots()
 
     def _sync_jenkins_dots(self):
         """有构建中任务时启动省略号动画，否则停表"""
@@ -5500,11 +5857,16 @@ class TrayNotifyApp:
                 self._bring_online(svc)
 
     def _on_cards_wheel(self, event):
-        if self._source != SOURCE_NACOS:
+        if self._source == SOURCE_NACOS:
+            if self._view_mode != "card" or not self._cards_canvas:
+                return
+            canvas = self._cards_canvas
+        elif self._source == SOURCE_JENKINS:
+            if self._view_mode != "card" or not self._jenkins_cards_canvas:
+                return
+            canvas = self._jenkins_cards_canvas
+        else:
             return
-        if self._view_mode != "card" or not self._cards_canvas:
-            return
-        canvas = self._cards_canvas
         x, y = self.root.winfo_pointerxy()
         if not (canvas.winfo_rootx() <= x <= canvas.winfo_rootx() + canvas.winfo_width()
                 and canvas.winfo_rooty() <= y <= canvas.winfo_rooty() + canvas.winfo_height()):

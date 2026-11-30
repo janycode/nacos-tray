@@ -54,6 +54,7 @@ pyinstaller --onefile --console --name TrayNotify_v2.0 --add-data "nacos.ico;." 
 - **菜单回调 lambda**: `lambda s=inst: ...` 默认参数捕获模式避免闭包晚绑定问题。
 - **线程安全**: `tray.py` 在守护线程中运行消息循环；Nacos 与 Jenkins 各自独立轮询线程，UI 更新通过 `root.after` 回主线程。
 - **配置分区**: `config.json` 内 `nacos` / `jenkins` / `notify` 子对象；备注与免打扰按 `nacos` / `jenkins` 命名空间存储。
+- **视图模式**: `view_mode` 为 Nacos 与 Jenkins 共用；两者各自实现表格/卡片渲染（Jenkins 卡片按 Job 父路径分组，配置键 `jenkins_card_fields`）。
 - **`data/` 目录**: 旧版遗留；当前配置位于 `.tray-notify`。
 - **无测试、无 lint、无 CI** — 独立桌面工具。
 - **主题**: 配置项 `theme_mode` / `theme_preset` / `theme_custom` / `theme_custom_accent`；`COLORS` 是运行时可变字典，切换主题会重建主窗口内容并重开已打开的子窗口，设置窗口原地重建。

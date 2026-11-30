@@ -6,11 +6,13 @@ This script is the single source of truth for the release contract enforced by
 - normalize version tags to ``vMAJOR.MINOR.PATCH``
 - require the tag, ``APP_VERSION`` and the first ``CHANGELOG`` entry to agree
 - require the release asset to be named ``TrayNotify_<tag>.exe``
+- verify ``APP_VERSION`` and the first ``CHANGELOG`` entry without a tag
 - generate and independently verify ``SHA256SUMS.txt``
 
 Usage::
 
     python .github/scripts/release_contract.py check --tag v2.2.0
+    python .github/scripts/release_contract.py check-version
     python .github/scripts/release_contract.py sha256 --output dist/SHA256SUMS.txt dist/TrayNotify_v2.2.0.exe
     python .github/scripts/release_contract.py verify dist/SHA256SUMS.txt
 """
@@ -74,6 +76,36 @@ def is_canonical_tag(tag):
         return False
 
 
+def check_changelog_entry(version, changelog):
+    """Validate the first ``CHANGELOG`` entry against canonical ``version``.
+
+    Returns the required ``exe_name``. Raises :class:`ReleaseContractError`
+    when the entry is missing, has no items, names another version, or names
+    another asset.
+    """
+    if not changelog:
+        raise ReleaseContractError("CHANGELOG is empty")
+    first = changelog[0]
+    try:
+        entry_version, exe_name, items = first
+    except (TypeError, ValueError):
+        raise ReleaseContractError(
+            "first CHANGELOG entry must be (version, exe_name, items)")
+    if not items:
+        raise ReleaseContractError("first CHANGELOG entry has no items")
+    if normalize_version(entry_version) != version:
+        raise ReleaseContractError(
+            "first CHANGELOG entry " + repr(entry_version)
+            + " does not match " + version)
+
+    expected_exe_name = "TrayNotify_" + version + ".exe"
+    if exe_name != expected_exe_name:
+        raise ReleaseContractError(
+            "first CHANGELOG entry must name " + expected_exe_name
+            + ", got " + repr(exe_name))
+    return expected_exe_name
+
+
 def check_version_contract(tag, app_version, changelog):
     """Validate that the tag, program version and first changelog entry agree.
 
@@ -92,28 +124,26 @@ def check_version_contract(tag, app_version, changelog):
         raise ReleaseContractError(
             "tag " + tag + " does not match APP_VERSION " + repr(app_version))
 
-    if not changelog:
-        raise ReleaseContractError("CHANGELOG is empty")
-    first = changelog[0]
+    exe_name = check_changelog_entry(tag, changelog)
+    return {"version": tag, "exe_name": exe_name}
+
+
+def check_app_version_contract(app_version, changelog):
+    """Validate ``APP_VERSION`` against the first ``CHANGELOG`` entry.
+
+    This is the tag-free contract used by pull request checks: the program
+    version and the newest changelog entry must agree, and the entry must
+    name ``TrayNotify_<version>.exe``.
+
+    Returns a dict with the canonical ``version`` and the required
+    ``exe_name``. Raises :class:`ReleaseContractError` on any mismatch.
+    """
     try:
-        entry_version, exe_name, items = first
-    except (TypeError, ValueError):
-        raise ReleaseContractError(
-            "first CHANGELOG entry must be (version, exe_name, items)")
-    if not items:
-        raise ReleaseContractError("first CHANGELOG entry has no items")
-    if normalize_version(entry_version) != tag:
-        raise ReleaseContractError(
-            "first CHANGELOG entry " + repr(entry_version)
-            + " does not match tag " + tag)
-
-    expected_exe_name = "TrayNotify_" + tag + ".exe"
-    if exe_name != expected_exe_name:
-        raise ReleaseContractError(
-            "first CHANGELOG entry must name " + expected_exe_name
-            + ", got " + repr(exe_name))
-
-    return {"version": tag, "exe_name": expected_exe_name}
+        version = normalize_version(app_version)
+    except ReleaseContractError as exc:
+        raise ReleaseContractError("APP_VERSION is invalid: " + str(exc))
+    exe_name = check_changelog_entry(version, changelog)
+    return {"version": version, "exe_name": exe_name}
 
 
 def load_main_contract(main_path):
@@ -155,6 +185,13 @@ def check_release(tag, main_path=None):
     app_version, changelog = load_main_contract(
         main_path if main_path is not None else ROOT / "main.py")
     return check_version_contract(tag, app_version, changelog)
+
+
+def check_version_release(main_path=None):
+    """Validate the tag-free version contract against ``main.py``."""
+    app_version, changelog = load_main_contract(
+        main_path if main_path is not None else ROOT / "main.py")
+    return check_app_version_contract(app_version, changelog)
 
 
 def sha256_file(path):
@@ -239,6 +276,12 @@ def build_parser():
     check.add_argument(
         "--main", default=str(ROOT / "main.py"), help="path to main.py")
 
+    check_version = subparsers.add_parser(
+        "check-version",
+        help="verify APP_VERSION and the first CHANGELOG entry agree")
+    check_version.add_argument(
+        "--main", default=str(ROOT / "main.py"), help="path to main.py")
+
     sha = subparsers.add_parser(
         "sha256", help="write SHA256SUMS.txt for release assets")
     sha.add_argument("--output", required=True, help="checksum file path")
@@ -259,6 +302,10 @@ def main(argv=None):
                     "no tag provided (use --tag or GITHUB_REF_NAME)")
             result = check_release(args.tag, Path(args.main))
             print("release contract OK: " + result["version"]
+                  + " -> " + result["exe_name"])
+        elif args.command == "check-version":
+            result = check_version_release(Path(args.main))
+            print("version contract OK: " + result["version"]
                   + " -> " + result["exe_name"])
         elif args.command == "sha256":
             entries = write_sha256sums(args.files, args.output)

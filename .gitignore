@@ -6,6 +6,9 @@ __pycache__/
 build/
 dist/
 
+# 发布流程生成的临时文件
+release-notes.md
+
 # 运行时数据（用户配置 / 凭证 / 备注）
 .nacos-tray/
 .tray-notify/

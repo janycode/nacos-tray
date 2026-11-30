@@ -69,6 +69,39 @@ class VersionContractTests(unittest.TestCase):
                 "v2.2.0", "v2.2.0", changelog("v2.2.0", "TrayNotify_v2.2.exe"))
 
 
+class VersionOnlyContractTests(unittest.TestCase):
+    def test_matching_app_version_and_changelog_return_strict_asset_name(self):
+        result = release_contract.check_app_version_contract(
+            "v2.2.0", changelog())
+        self.assertEqual("v2.2.0", result["version"])
+        self.assertEqual("TrayNotify_v2.2.0.exe", result["exe_name"])
+
+    def test_changelog_version_mismatch_is_rejected(self):
+        with self.assertRaises(release_contract.ReleaseContractError):
+            release_contract.check_app_version_contract(
+                "v2.2.0", changelog("v2.1.0", "TrayNotify_v2.1.0.exe"))
+
+    def test_exe_name_must_be_versioned_with_app_version(self):
+        with self.assertRaises(release_contract.ReleaseContractError):
+            release_contract.check_app_version_contract(
+                "v2.2.0", changelog("v2.2.0", "TrayNotify_v2.2.exe"))
+
+    def test_empty_changelog_is_rejected(self):
+        with self.assertRaises(release_contract.ReleaseContractError):
+            release_contract.check_app_version_contract("v2.2.0", [])
+
+    def test_missing_changelog_items_are_rejected(self):
+        with self.assertRaises(release_contract.ReleaseContractError):
+            release_contract.check_app_version_contract(
+                "v2.2.0", [("v2.2.0", "TrayNotify_v2.2.0.exe", [])])
+
+    def test_non_canonical_app_version_is_normalized(self):
+        result = release_contract.check_app_version_contract(
+            "2.2", [("v2.2.0", "TrayNotify_v2.2.0.exe", ["item"])])
+        self.assertEqual("v2.2.0", result["version"])
+        self.assertEqual("TrayNotify_v2.2.0.exe", result["exe_name"])
+
+
 class RepositoryReleaseContractTests(unittest.TestCase):
     def current_tag(self):
         app_version, _changelog = release_contract.load_main_contract(
@@ -103,6 +136,32 @@ class RepositoryReleaseContractTests(unittest.TestCase):
             cwd=str(ROOT), capture_output=True, text=True)
         self.assertNotEqual(0, rejected.returncode)
         self.assertIn(other, rejected.stderr)
+
+    def test_cli_check_version_accepts_repository(self):
+        tag = self.current_tag()
+
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "check-version"],
+            cwd=str(ROOT), capture_output=True, text=True)
+
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertIn("TrayNotify_" + tag + ".exe", completed.stdout)
+
+    def test_cli_check_version_rejects_mismatched_changelog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp) / "main.py"
+            main.write_text(
+                'APP_VERSION = "v9.9.9"\n'
+                'CHANGELOG = [("v2.2.0", "TrayNotify_v2.2.0.exe", ["item"])]\n',
+                encoding="utf-8")
+
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), "check-version",
+                 "--main", str(main)],
+                cwd=str(ROOT), capture_output=True, text=True)
+
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("v9.9.9", completed.stderr)
 
 
 class Sha256SumsTests(unittest.TestCase):

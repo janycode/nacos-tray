@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 import theme as theme_mod
+import update_check
 import notifier as notifier_mod
 import daozai_sink
 from nacos_client import NacosClient
@@ -1208,6 +1209,7 @@ class SettingsDialog:
         for i, (label, value) in enumerate([
             ("应用名称", APP_NAME),
             ("当前版本", APP_VERSION),
+            ("运行方式", "独立程序" if getattr(sys, "frozen", False) else "源码（Python）"),
             ("通知源", "Nacos v3.x / Jenkins 2.x"),
             ("作者", "JiangYuan"),
             ("邮箱", "yuan62387@qq.com"),
@@ -1220,6 +1222,7 @@ class SettingsDialog:
                       font=theme_mod.font("body" if label != "应用名称" else "title",
                                          label == "应用名称"),
                       foreground=COLORS["text_primary"]).grid(row=i, column=1, sticky=tk.W, pady=1)
+        self._build_update_section(page)
         ttk.Separator(page, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(sp_sm, sp_xs))
         ttk.Label(page, text="更新记录", font=theme_mod.font("secondary", True),
                   foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
@@ -1248,6 +1251,125 @@ class SettingsDialog:
                          justify=tk.LEFT, wraplength=520).pack(
                     fill=tk.X, padx=(sp_md, 0))
         return page
+
+    def _build_update_section(self, parent):
+        """关于页更新区：始终可用的检查按钮 + 当前状态与最近检查结果"""
+        import tkinter as tk
+        from tkinter import ttk
+        sp_xs, sp_sm = theme_mod.SPACING_SCALE[0], theme_mod.SPACING_SCALE[1]
+        head = ttk.Frame(parent)
+        head.pack(fill=tk.X, pady=(sp_sm, sp_xs))
+        ttk.Label(head, text="更新", font=theme_mod.font("secondary", True),
+                  foreground=COLORS["text_secondary"]).pack(side=tk.LEFT)
+        self._update_button = ttk.Button(head, text="检查更新",
+                                         command=self._check_update)
+        self._update_button.pack(side=tk.RIGHT)
+        self._update_busy = False
+        self._update_result = None
+        self._update_primary_var = tk.StringVar(value="")
+        self._update_detail_var = tk.StringVar(value="")
+        self._update_meta_var = tk.StringVar(value="")
+        self._update_primary_label = ttk.Label(
+            parent, textvariable=self._update_primary_var,
+            font=theme_mod.font("body", True),
+            foreground=COLORS["text_primary"])
+        self._update_primary_label.pack(anchor=tk.W)
+        ttk.Label(parent, textvariable=self._update_detail_var,
+                  font=theme_mod.font("secondary"),
+                  foreground=COLORS["text_secondary"],
+                  justify=tk.LEFT, wraplength=520).pack(anchor=tk.W, pady=(2, 0))
+        ttk.Label(parent, textvariable=self._update_meta_var,
+                  font=theme_mod.font("micro"),
+                  foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
+        if not getattr(sys, "frozen", False):
+            ttk.Label(parent, text="源码运行模式：仅检查并展示版本，不会下载或替换程序",
+                      font=theme_mod.font("micro"),
+                      foreground=COLORS["text_secondary"]).pack(anchor=tk.W)
+        self._render_update_section()
+
+    def _stored_update_result(self):
+        if self.app is not None:
+            return getattr(self.app, "update_check_result", None)
+        return self._update_result
+
+    def _store_update_result(self, result):
+        """检查结果挂在应用对象上，关闭并重开设置后仍可见"""
+        if self.app is not None:
+            self.app.update_check_result = result
+        else:
+            self._update_result = result
+
+    def _check_update(self):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        try:
+            self._update_button.configure(state="disabled")
+        except Exception:
+            pass
+        self._update_primary_var.set("正在检查更新…")
+        self._update_detail_var.set("正在查询官方仓库的最新稳定版本。")
+        self._update_meta_var.set("")
+        try:
+            self._update_primary_label.configure(foreground=COLORS["text_secondary"])
+        except Exception:
+            pass
+
+        def work():
+            result = update_check.check_for_update(APP_VERSION)
+            self._store_update_result(result)
+            return result
+
+        def done(status, payload):
+            self._update_busy = False
+            try:
+                self._update_button.configure(state="normal")
+            except Exception:
+                pass
+            if status == "error":
+                self._store_update_result(
+                    update_check.error_result(APP_VERSION, str(payload)))
+            self._render_update_section()
+
+        self._run_async(work, done)
+
+    def _render_update_section(self):
+        """按最近一次检查结果刷新关于页状态区（不发起网络请求）"""
+        result = self._stored_update_result()
+        if result is None:
+            self._update_primary_var.set("尚未检查更新")
+            self._update_detail_var.set(
+                "点击“检查更新”查询官方仓库的最新稳定版本。")
+            self._update_meta_var.set("")
+            self._update_primary_label.configure(
+                foreground=COLORS["text_primary"])
+            return
+
+        detail = []
+        color = COLORS["text_primary"]
+        if result.available:
+            title = "发现新版本 " + (result.latest_version or "")
+            detail.append("当前版本 " + result.current_version
+                          + "  →  最新版本 " + (result.latest_version or ""))
+            if result.summary:
+                detail.append(result.summary)
+            color = COLORS["primary"]
+        elif result.status == update_check.STATUS_UP_TO_DATE:
+            title = "已是最新版本 " + result.current_version
+            detail.append("当前版本 " + result.current_version)
+            color = COLORS["online"]
+        elif result.status == update_check.STATUS_NOT_UPDATABLE:
+            title = "暂不可更新"
+            detail.append(result.message)
+            color = COLORS["warning"]
+        else:
+            title = "检查更新失败"
+            detail.append(result.message or "请稍后重试")
+            color = COLORS["offline"]
+        self._update_primary_var.set(title)
+        self._update_detail_var.set(chr(10).join(detail))
+        self._update_meta_var.set("最近检查：" + result.checked_at)
+        self._update_primary_label.configure(foreground=color)
 
     def _password_row(self, parent, label, var):
         from tkinter import ttk
@@ -3222,6 +3344,7 @@ class TrayNotifyApp:
         self._menu_service_name = None
         self._last_pin_click = None
         self._poll_in_progress = False
+        self.update_check_result = None
         self._dialogs = {}
         self._theme_job = None
         self._shortcut_sequences = []

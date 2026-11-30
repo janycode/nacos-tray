@@ -347,12 +347,6 @@ def changelog_toggle(open_indices, index):
     return toggled
 
 
-def changelog_heading(version, name, items, expanded):
-    """更新记录条目头部文案：箭头 + 版本号 + 程序名与条数"""
-    arrow = "▼" if expanded else "▶"
-    return arrow + " " + version + "  " + name + "  ·  " + str(len(items)) + " 条"
-
-
 class ThinScrollbar(tk.Canvas):
     """跟随主题的 6px 细滚动条；可外接 controller 处理虚拟滚动"""
 
@@ -1324,7 +1318,6 @@ class SettingsDialog:
 
     def _apply_changelog_state(self):
         """按当前展开集合显示/隐藏各条内容，并更新头部箭头"""
-        import tkinter as tk
         for index, entry in enumerate(getattr(self, "_changelog_entries", [])):
             expanded = index in self._changelog_open
             entry["arrow"].configure(text="▼" if expanded else "▶")

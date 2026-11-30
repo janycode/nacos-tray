@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `on:` 增加 `pull_request` 与 `workflow_dispatch`；`workflow_dispatch` 提供可选输入 `tag`
 - [ ] `actions/checkout@v4` 的 `ref` 取 `${{ inputs.tag || github.ref }}`，使手动重跑能检出指定标签
@@ -19,3 +19,5 @@
 - [ ] 本地验证：`release_contract.py check --tag v2.2.0`、`check-version`、`sha256`、`verify` 全部通过；`python -m unittest -v` 通过
 
 ## Comments
+
+实现在 `impl/04`（`6979e16`），合并于 `85a2d9b`。工作流新增 `pull_request` 与 `workflow_dispatch`（可选 `tag` 输入），checkout 用 `inputs.tag || github.ref`；`env.RELEASE_TAG` / `env.IS_TAG_RELEASE` 控制门禁分支与发布步骤；标签事件跑 `check --tag`，其余跑新增的 `check-version`。发布前新增冒烟步骤（`Start-Process -PassThru` 监测 10 秒存活）。`release_contract.py` 抽出 `check_changelog_entry`，新增 `check_app_version_contract` / `check_version_release` 与 `check-version` 子命令。`release-notes.md` 已 gitignore。合并后全量 152 个测试通过，`check --tag v2.2.0` / `check-version` / `sha256` + `verify` 均 rc=0。

@@ -432,7 +432,7 @@ class AssistantPowerShellTests(InstallTestCase):
         for name, payload in preserved.items():
             self.assertEqual(payload, (config_dir / name).read_bytes())
 
-    def run_assistant_with_launch(self, target, new_exe, grace=1, attempts=2):
+    def run_assistant_with_launch(self, target, new_exe, window=1, attempts=2):
         assistant_dir = self.root / "assistant"
         script = update_install.write_assistant_script(str(assistant_dir))
         args = update_install.build_assistant_arguments(
@@ -444,7 +444,7 @@ class AssistantPowerShellTests(InstallTestCase):
             cleanup_dir=str(self.download_dir),
             timeout_seconds=8,
             pre_launch_delay_seconds=0,
-            launch_grace_seconds=grace,
+            launch_window_seconds=window,
             launch_max_attempts=attempts)
         self.addCleanup(self.kill_process_tree_under, self.root)
         return subprocess.run(
@@ -460,37 +460,60 @@ class AssistantPowerShellTests(InstallTestCase):
              "ForEach-Object { taskkill /PID $_.ProcessId /T /F }"],
             capture_output=True)
 
-    def test_assistant_keeps_new_version_when_it_stays_alive(self):
-        target = self.install_dir / "TrayNotify_v2.2.0.cmd"
-        target.write_bytes(
-            b"@echo off\r\nREM old\r\nping -n 8 127.0.0.1 >nul\r\n")
-        new_exe = self.download_dir / "TrayNotify_v2.3.0.cmd"
-        new_exe.write_bytes(
-            b"@echo off\r\nREM new\r\nping -n 8 127.0.0.1 >nul\r\n")
+    def write_vbs(self, path, body):
+        path.write_text(body, encoding="ascii")
+        return path
 
-        completed = self.run_assistant_with_launch(target, new_exe)
+    def test_assistant_keeps_new_version_when_its_window_appears(self):
+        target = self.write_vbs(
+            self.install_dir / "TrayNotify_v2.2.0.vbs",
+            'REM old\nMsgBox "old", 0, "Tray Notify Tool v2.2.3"\n')
+        new_exe = self.write_vbs(
+            self.download_dir / "TrayNotify_v2.3.0.vbs",
+            'REM new\nMsgBox "new", 0, "Tray Notify Tool v2.2.3"\n')
+
+        completed = self.run_assistant_with_launch(target, new_exe, window=6)
 
         self.assertEqual(0, completed.returncode,
                          completed.stderr + completed.stdout)
-        self.assertIn(b"REM new", target.read_bytes())
+        self.assertIn("REM new", target.read_text(encoding="ascii"))
         self.assertFalse(self.error_file.exists())
 
-    def test_assistant_rolls_back_when_new_version_exits_immediately(self):
-        target = self.install_dir / "TrayNotify_v2.2.0.cmd"
-        target.write_bytes(b"@echo off\r\nREM old\r\nexit /b 0\r\n")
-        new_exe = self.download_dir / "TrayNotify_v2.3.0.cmd"
-        new_exe.write_bytes(b"@echo off\r\nREM new\r\nexit /b 0\r\n")
+    def test_assistant_rolls_back_when_new_version_never_opens_a_window(self):
+        target = self.write_vbs(
+            self.install_dir / "TrayNotify_v2.2.0.vbs",
+            'REM old\nWScript.Quit\n')
+        new_exe = self.write_vbs(
+            self.download_dir / "TrayNotify_v2.3.0.vbs",
+            'REM new\nWScript.Quit\n')
 
-        completed = self.run_assistant_with_launch(target, new_exe)
+        completed = self.run_assistant_with_launch(target, new_exe, window=1)
 
         self.assertNotEqual(0, completed.returncode,
                             completed.stderr + completed.stdout)
-        self.assertEqual(b"@echo off\r\nREM old\r\nexit /b 0\r\n",
-                         target.read_bytes())
+        self.assertIn("REM old", target.read_text(encoding="ascii"))
         self.assertTrue(self.error_file.exists())
         payload = json.loads(self.error_file.read_text(encoding="utf-8-sig"))
         self.assertEqual("launch-failed", payload["reason"])
         self.assertIn("已恢复旧版", payload["message"])
+
+    def test_assistant_rolls_back_when_only_an_error_dialog_appears(self):
+        # 真实故障形态：PyInstaller 引导失败只弹一个标题为 Error 的模态框，
+        # 进程不会退出，应用主窗口始终不出现。
+        target = self.write_vbs(
+            self.install_dir / "TrayNotify_v2.2.0.vbs",
+            'REM old\nWScript.Quit\n')
+        new_exe = self.write_vbs(
+            self.download_dir / "TrayNotify_v2.3.0.vbs",
+            'REM new\nMsgBox "Failed to load Python DLL", 0, "Error"\n')
+
+        completed = self.run_assistant_with_launch(target, new_exe, window=1)
+
+        self.assertNotEqual(0, completed.returncode,
+                            completed.stderr + completed.stdout)
+        self.assertIn("REM old", target.read_text(encoding="ascii"))
+        payload = json.loads(self.error_file.read_text(encoding="utf-8-sig"))
+        self.assertEqual("launch-failed", payload["reason"])
 
     def test_assistant_rolls_back_when_replacement_fails(self):
         completed = self.run_assistant(

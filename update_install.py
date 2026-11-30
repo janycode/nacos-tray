@@ -29,8 +29,8 @@ ASSISTANT_SCRIPT_NAME = "update_assistant.ps1"
 ERROR_FILE_NAME = "update-error.json"
 # 替换后先等一会再启动：杀软常扫描刚落盘的新 exe，而 onefile 偏要在这时解压 DLL
 PRE_LAUNCH_DELAY_SECONDS = 3
-# 启动后观察的宽限窗口；窗口内退出视为启动失败并重试
-LAUNCH_GRACE_SECONDS = 5
+# 启动后等待主窗口出现的窗口；超时需要重试，仍失败则回滚
+LAUNCH_WINDOW_SECONDS = 15
 LAUNCH_MAX_ATTEMPTS = 2
 
 # 安装会话阶段
@@ -57,7 +57,7 @@ _ASSISTANT_SCRIPT = r"""param(
     [string]$CleanupDir = "",
     [int]$TimeoutSeconds = 90,
     [int]$PreLaunchDelaySeconds = 3,
-    [int]$LaunchGraceSeconds = 5,
+    [int]$LaunchWindowSeconds = 15,
     [int]$LaunchMaxAttempts = 2,
     [switch]$SkipLaunch
 )
@@ -83,7 +83,8 @@ function Write-UpdateError {
     }
 }
 
-# 启动一次并观察一个宽限窗口：窗口内进程退出即视为启动失败。
+# 启动一次并等待主窗口出现。PyInstaller 引导失败会弹模态错误框（标题为 Error）、
+# 进程不会退出，所以「进程是否退出」判断不出来，必须看应用自己的主窗口。
 function Start-TargetAppOnce {
     try {
         $folder = [System.IO.Path]::GetDirectoryName($TargetExe)
@@ -91,12 +92,16 @@ function Start-TargetAppOnce {
     } catch {
         return $false
     }
-    $deadline = (Get-Date).AddSeconds($LaunchGraceSeconds)
+    $deadline = (Get-Date).AddSeconds($LaunchWindowSeconds)
     while ((Get-Date) -lt $deadline) {
         if ($process.HasExited) { return $false }
-        Start-Sleep -Milliseconds 200
+        $window = Get-Process -ErrorAction SilentlyContinue |
+                  Where-Object { $_.MainWindowTitle -like 'Tray Notify Tool*' } |
+                  Select-Object -First 1
+        if ($window) { return $true }
+        Start-Sleep -Milliseconds 500
     }
-    return $true
+    return $false
 }
 
 # 返回 $true 表示启动成功；$SkipLaunch 时直接返回成功。
@@ -108,7 +113,7 @@ function Start-TargetApp {
     for ($attempt = 1; $attempt -le $LaunchMaxAttempts; $attempt++) {
         if (Start-TargetAppOnce) { return $true }
         if ($attempt -lt $LaunchMaxAttempts) {
-            Start-Sleep -Seconds $LaunchGraceSeconds
+            Start-Sleep -Seconds ([Math]::Min($LaunchWindowSeconds, 3))
         }
     }
     return $false
@@ -327,7 +332,7 @@ def build_assistant_arguments(process_id, target_exe, new_exe, backup_exe,
                               error_file, cleanup_dir="",
                               timeout_seconds=ASSISTANT_TIMEOUT_SECONDS,
                               pre_launch_delay_seconds=PRE_LAUNCH_DELAY_SECONDS,
-                              launch_grace_seconds=LAUNCH_GRACE_SECONDS,
+                              launch_window_seconds=LAUNCH_WINDOW_SECONDS,
                               launch_max_attempts=LAUNCH_MAX_ATTEMPTS,
                               skip_launch=False):
     """构造 PowerShell 参数列表；调用方始终以列表传参，不拼接命令行。"""
@@ -339,7 +344,7 @@ def build_assistant_arguments(process_id, target_exe, new_exe, backup_exe,
         "-ErrorFile", os.path.abspath(str(error_file)),
         "-TimeoutSeconds", str(int(timeout_seconds)),
         "-PreLaunchDelaySeconds", str(int(pre_launch_delay_seconds)),
-        "-LaunchGraceSeconds", str(int(launch_grace_seconds)),
+        "-LaunchWindowSeconds", str(int(launch_window_seconds)),
         "-LaunchMaxAttempts", str(int(launch_max_attempts)),
     ]
     if cleanup_dir:

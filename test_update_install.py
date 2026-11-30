@@ -32,7 +32,7 @@ def available_result():
         "html_url": "https://github.com/janycode/nacos-tray/releases/tag/" + VERSION,
         "assets": [asset(EXE_NAME, EXE_URL), asset(SUMS_NAME, SUMS_URL)],
     }
-    return update_check.evaluate_release(release, CURRENT)
+    return update_check.evaluate_releases([release], CURRENT)
 
 
 class FakeClock:

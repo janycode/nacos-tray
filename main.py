@@ -28,7 +28,7 @@ from jenkins_client import (
 from jenkins_monitor import JenkinsMonitor
 
 APP_NAME = "Tray Notify Tool"
-APP_VERSION = "v2.2"
+APP_VERSION = "v2.2.0"
 
 SOURCE_NACOS = "nacos"
 SOURCE_JENKINS = "jenkins"
@@ -214,7 +214,7 @@ JENKINS_CARD_FIELD_LABELS = [
 ]
 JENKINS_UNGROUPED = "未分组"
 CHANGELOG = [
-    ("v2.2", "TrayNotify_v2.2.exe", [
+    ("v2.2.0", "TrayNotify_v2.2.0.exe", [
         "Jenkins 新增卡片视图：按文件夹分组展示构建任务，与 Nacos 共用视图模式",
         "外观设置新增 Jenkins 卡片字段配置，名称字号等设置两个来源共用",
         "搜索同时匹配 Jenkins 任务名、备注、项目与分支",

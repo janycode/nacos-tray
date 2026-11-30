@@ -9,7 +9,7 @@ except Exception:
     pass
 
 ROOT = Path(__file__).resolve().parents[2]
-TAG = os.environ.get("GITHUB_REF_NAME", "").strip()
+TAG = os.environ.get("RELEASE_TAG", "").strip()
 VERSION = TAG if TAG.startswith("v") else "v" + TAG
 
 notes = ""

@@ -5282,10 +5282,11 @@ class TrayNotifyApp:
             fields = self._jenkins_card_fields()
         name = str(job.get("name") or "")
         alias = (self.notes.get("jenkins") or {}).get(name, "")
+        leaf = name.rsplit("/", 1)[-1]
         if fields.get("note"):
-            display = alias or name.rsplit("/", 1)[-1] or name
+            display = alias or leaf
         else:
-            display = name.rsplit("/", 1)[-1] or name
+            display = leaf
         if fields.get("dnd") and name in (self.dnd.get("jenkins") or {}):
             display = "[勿扰] " + display
         return display
@@ -5414,10 +5415,6 @@ class TrayNotifyApp:
         self._set_jenkins_card_detail(state, "detail1", 0, lines[0])
         self._set_jenkins_card_detail(state, "detail2", 1, lines[1])
 
-    def _sync_jenkins_card(self, job_name, job):
-        state = self._ensure_jenkins_card(job_name)
-        self._update_jenkins_card(state, job)
-
     def _jenkins_card_jobs(self, search_lower):
         jobs = []
         showing = 0
@@ -5454,7 +5451,8 @@ class TrayNotifyApp:
         for job in jobs:
             key = str(job.get("name") or "")
             names.append(key)
-            self._sync_jenkins_card(key, job)
+            state = self._ensure_jenkins_card(key)
+            self._update_jenkins_card(state, job)
         for key in list(self._jenkins_card_states):
             if key not in names:
                 self._jenkins_card_states.pop(key)["frame"].destroy()

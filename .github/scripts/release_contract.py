@@ -271,8 +271,8 @@ def build_parser():
     check = subparsers.add_parser(
         "check", help="verify tag, APP_VERSION and CHANGELOG agree")
     check.add_argument(
-        "--tag", default=os.environ.get("GITHUB_REF_NAME", "").strip(),
-        help="release tag (defaults to GITHUB_REF_NAME)")
+        "--tag", default=os.environ.get("RELEASE_TAG", "").strip(),
+        help="release tag (defaults to RELEASE_TAG)")
     check.add_argument(
         "--main", default=str(ROOT / "main.py"), help="path to main.py")
 
@@ -299,7 +299,7 @@ def main(argv=None):
         if args.command == "check":
             if not args.tag:
                 raise ReleaseContractError(
-                    "no tag provided (use --tag or GITHUB_REF_NAME)")
+                    "no tag provided (use --tag or RELEASE_TAG)")
             result = check_release(args.tag, Path(args.main))
             print("release contract OK: " + result["version"]
                   + " -> " + result["exe_name"])

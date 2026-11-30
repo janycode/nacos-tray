@@ -446,6 +446,12 @@ class AssistantPowerShellTests(InstallTestCase):
         self.assertEqual("replace-failed", payload["reason"])
         self.assertTrue(payload["message"])
 
+        consumed = update_install.consume_install_error(str(self.error_file))
+        self.assertEqual(payload["message"], consumed["message"])
+        self.assertFalse(self.error_file.exists())
+        self.assertIsNone(
+            update_install.consume_install_error(str(self.error_file)))
+
 
 if __name__ == "__main__":
     unittest.main()

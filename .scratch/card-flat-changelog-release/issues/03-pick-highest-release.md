@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `update_check.py` 的端点由 `/releases/latest` 改为 `/releases?per_page=100`
 - [ ] `build_release_request` 指向新端点，保留 User-Agent 与 GitHub API 头
@@ -19,3 +19,5 @@
 - [ ] 新增测试：列表中同时存在高版本草稿、预发布与低版本正式版本时，只选最高正式版本；补发旧版本不会遮蔽更高版本
 
 ## Comments
+
+实现在 `impl/03`（`4155514`），合并于 `2133f10`。`evaluate_release` → `evaluate_releases`（遍历列表、跳过草稿/预发布/无法解析的标签、按 semver 取最高），`fetch_latest_release` → `fetch_releases`，`RELEASES_LATEST_API` → `RELEASES_API`（`/releases?per_page=100`）；新增 `_no_candidate_result` 说明无可安装正式版本的原因。5 个测试文件同步更新，`test_update_check.py` 新增 `HighestReleaseSelectionTests`（8 个）。合并后全量 160 个测试通过。

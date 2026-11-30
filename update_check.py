@@ -5,8 +5,8 @@
 
 约束：
 
-- 固定查询官方仓库 janycode/nacos-tray 的最新稳定 Release。
-- 语义版本比较；草稿、预发布、非法版本、缺少必需资产的 Release 不可更新。
+- 固定查询官方仓库 janycode/nacos-tray 的 Release 列表，按语义版本取最高正式版本。
+- 语义版本比较；草稿、预发布、非法版本的条目跳过；缺少必需资产的候选不可更新。
 - 必需资产严格为 ``TrayNotify_<tag>.exe`` 与 ``SHA256SUMS.txt``。
 - 仅用标准库，``urllib`` 默认读取 Windows 系统代理。
 """
@@ -21,8 +21,8 @@ from datetime import datetime
 from typing import Optional
 
 REPOSITORY = "janycode/nacos-tray"
-RELEASES_LATEST_API = (
-    "https://api.github.com/repos/" + REPOSITORY + "/releases/latest")
+RELEASES_API = (
+    "https://api.github.com/repos/" + REPOSITORY + "/releases?per_page=100")
 CHECKSUMS_NAME = "SHA256SUMS.txt"
 EXE_NAME_PREFIX = "TrayNotify_"
 USER_AGENT_PREFIX = "TrayNotify-UpdateCheck"
@@ -171,40 +171,78 @@ def _result(status, current_version, checked_at, latest_version=None,
     )
 
 
-def evaluate_release(payload, current_version, checked_at=None):
-    """根据 GitHub Release JSON 判断是否有可安装的新版本。
+def _no_candidate_result(current_version, stamp, skipped_draft,
+                         skipped_prerelease, skipped_invalid):
+    """列表里没有可安装的正式版本时给出说明原因的结果。"""
+    labels = []
+    if skipped_draft:
+        labels.append("草稿")
+    if skipped_prerelease:
+        labels.append("预发布版本")
+    if skipped_invalid:
+        labels.append("版本号无法识别")
+    if skipped_draft:
+        reason = REASON_DRAFT
+    elif skipped_prerelease:
+        reason = REASON_PRERELEASE
+    else:
+        reason = REASON_INVALID_VERSION
+    if labels:
+        message = ("官方仓库没有找到可安装的正式 Release（仅见 "
+                   + "、".join(labels) + "），暂不可更新")
+    else:
+        message = "官方仓库暂无 Release，暂不可更新"
+    return _result(
+        STATUS_NOT_UPDATABLE, current_version, stamp,
+        reason=reason, message=message)
+
+
+def evaluate_releases(payload, current_version, checked_at=None):
+    """从 GitHub Release 列表 JSON 中挑出语义版本最高的正式版本。
 
     不访问网络；``current_version`` 非法时抛 :class:`InvalidVersion`。
+    遍历列表，跳过草稿、预发布与无法解析的标签；没有可解析的正式版本时
+    返回 ``STATUS_NOT_UPDATABLE``。
     """
     stamp = checked_at or _now_text()
     parse_version(current_version)
 
-    if not isinstance(payload, dict):
+    if not isinstance(payload, list):
         return _result(
             STATUS_NOT_UPDATABLE, current_version, stamp,
-            reason=REASON_INVALID_VERSION,
-            message="无法识别 Release 信息，暂不可更新")
+            reason=REASON_PARSE,
+            message="无法识别官方 Release 列表，暂不可更新")
 
-    tag = payload.get("tag_name")
-    if payload.get("draft"):
-        return _result(
-            STATUS_NOT_UPDATABLE, current_version, stamp,
-            reason=REASON_DRAFT,
-            message="最新 Release 仍是草稿，暂不可更新")
-    if payload.get("prerelease"):
-        return _result(
-            STATUS_NOT_UPDATABLE, current_version, stamp,
-            reason=REASON_PRERELEASE,
-            message="最新 Release 是预发布版本，暂不可更新")
+    candidates = []
+    skipped_draft = False
+    skipped_prerelease = False
+    skipped_invalid = False
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        if item.get("draft"):
+            skipped_draft = True
+            continue
+        if item.get("prerelease"):
+            skipped_prerelease = True
+            continue
+        try:
+            parts = parse_version(item.get("tag_name"))
+        except InvalidVersion:
+            skipped_invalid = True
+            continue
+        candidates.append((parts, item))
 
-    try:
-        latest_parts = parse_version(tag)
-    except InvalidVersion:
-        return _result(
-            STATUS_NOT_UPDATABLE, current_version, stamp,
-            reason=REASON_INVALID_VERSION,
-            message="最新 Release 的版本号无法识别，暂不可更新")
-    latest_version = "v" + ".".join(str(part) for part in latest_parts)
+    if not candidates:
+        return _no_candidate_result(
+            current_version, stamp, skipped_draft, skipped_prerelease,
+            skipped_invalid)
+
+    candidates.sort(key=lambda entry: entry[0], reverse=True)
+    chosen = candidates[0][1]
+    tag = chosen.get("tag_name")
+    latest_version = "v" + ".".join(
+        str(part) for part in parse_version(tag))
 
     if compare_versions(tag, current_version) <= 0:
         return _result(
@@ -215,7 +253,7 @@ def evaluate_release(payload, current_version, checked_at=None):
 
     required = (exe_name_for(tag), CHECKSUMS_NAME)
     assets = {}
-    for item in payload.get("assets") or []:
+    for item in chosen.get("assets") or []:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
             assets.setdefault(item["name"], item)
     missing = [name for name in required if name not in assets]
@@ -224,7 +262,7 @@ def evaluate_release(payload, current_version, checked_at=None):
             STATUS_NOT_UPDATABLE, current_version, stamp,
             latest_version=latest_version,
             reason=REASON_MISSING_ASSETS,
-            message="最新 Release " + tag + " 缺少必需资产（"
+            message="最高正式 Release " + tag + " 缺少必需资产（"
                     + "、".join(missing) + "），暂不可更新")
 
     asset_url = secure_download_url(assets[required[0]].get(
@@ -236,18 +274,18 @@ def evaluate_release(payload, current_version, checked_at=None):
             STATUS_NOT_UPDATABLE, current_version, stamp,
             latest_version=latest_version,
             reason=REASON_UNSAFE_ASSET_URL,
-            message="最新 Release " + tag
+            message="最高正式 Release " + tag
                     + " 的下载地址缺失或不是 HTTPS，为了安全暂不可更新",
             asset_name=required[0],
             checksums_name=required[1])
 
-    release_url = payload.get("html_url")
+    release_url = chosen.get("html_url")
     return _result(
         STATUS_AVAILABLE, current_version, stamp,
         latest_version=latest_version,
         message="发现新版本 " + latest_version + "，当前版本 "
                 + _current_text(current_version),
-        summary=summarize_notes(payload.get("body")),
+        summary=summarize_notes(chosen.get("body")),
         release_url=release_url if isinstance(release_url, str) else "",
         asset_name=required[0],
         checksums_name=required[1],
@@ -256,8 +294,8 @@ def evaluate_release(payload, current_version, checked_at=None):
 
 
 def build_release_request(current_version):
-    """构造查询最新稳定 Release 的请求，带 User-Agent 与 GitHub API 头。"""
-    request = urllib.request.Request(RELEASES_LATEST_API)
+    """构造查询官方仓库 Release 列表的请求，带 User-Agent 与 GitHub API 头。"""
+    request = urllib.request.Request(RELEASES_API)
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header(
         "User-Agent", USER_AGENT_PREFIX + "/" + _current_text(current_version))
@@ -272,8 +310,8 @@ def system_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler()).open
 
 
-def fetch_latest_release(current_version, timeout=DEFAULT_TIMEOUT, opener=None):
-    """请求官方仓库的最新稳定 Release，返回解析后的 JSON。"""
+def fetch_releases(current_version, timeout=DEFAULT_TIMEOUT, opener=None):
+    """请求官方仓库的 Release 列表，返回解析后的 JSON。"""
     request = build_release_request(current_version)
     open_url = opener or system_opener()
     with open_url(request, timeout=timeout) as response:
@@ -293,11 +331,11 @@ def error_result(current_version, message, reason=REASON_NETWORK):
 
 
 def check_for_update(current_version, fetch=None, timeout=DEFAULT_TIMEOUT):
-    """检查最新稳定 Release。
+    """检查官方仓库的 Release 列表，按语义版本判断是否有可安装的新版本。
 
     从不抛异常：网络或解析失败时返回 ``STATUS_ERROR`` 结果，当前版本不变。
     """
-    fetch = fetch or fetch_latest_release
+    fetch = fetch or fetch_releases
     try:
         payload = fetch(current_version, timeout=timeout)
     except urllib.error.HTTPError as exc:
@@ -327,6 +365,6 @@ def check_for_update(current_version, fetch=None, timeout=DEFAULT_TIMEOUT):
             "检查更新失败：" + str(exc))
 
     try:
-        return evaluate_release(payload, current_version)
+        return evaluate_releases(payload, current_version)
     except InvalidVersion as exc:
         return _error_result(current_version, REASON_INVALID_VERSION, str(exc))

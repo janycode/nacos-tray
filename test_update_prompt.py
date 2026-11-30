@@ -32,13 +32,13 @@ def release(tag="v2.3.0", body=None):
 
 
 def available_result(tag="v2.3.0"):
-    return update_check.evaluate_release(release(tag), CURRENT,
-                                         checked_at="2023-11-14 22:13:20")
+    return update_check.evaluate_releases([release(tag)], CURRENT,
+                                          checked_at="2023-11-14 22:13:20")
 
 
 def up_to_date_result():
-    return update_check.evaluate_release(release("v2.2.0"), CURRENT,
-                                         checked_at="2023-11-14 22:13:20")
+    return update_check.evaluate_releases([release("v2.2.0")], CURRENT,
+                                          checked_at="2023-11-14 22:13:20")
 
 
 def error_result():

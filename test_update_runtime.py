@@ -29,8 +29,8 @@ def available_result(tag="v2.3.0"):
         "assets": [asset("TrayNotify_" + tag + ".exe"),
                    asset("SHA256SUMS.txt")],
     }
-    return update_check.evaluate_release(
-        release, CURRENT, checked_at="2023-11-14 22:13:20")
+    return update_check.evaluate_releases(
+        [release], CURRENT, checked_at="2023-11-14 22:13:20")
 
 
 class FakeClock:

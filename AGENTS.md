@@ -11,23 +11,20 @@ python main.py           # 调试模式
 
 `start.bat` / `debug.bat` 在 PATH 或硬编码路径中查找 `pythonw.exe` / `python.exe`。
 
-## 打包（两种互斥方式，不要同时使用）
+## 打包
 
-1. **PyInstaller**（推荐）: `pyinstaller TrayNotify_v2.0.spec` → `dist/TrayNotify_v2.0.exe`
+本地打包仅供自测，用 PyInstaller CLI 即可：
 
 ```sh
-# 打包（带控制台，如不需要带控制台则去掉 --console 或者把它换成 --windowed）
+# 带控制台；去掉 --console 或改用 --windowed 即为无控制台窗口
 pyinstaller --onefile --console --name TrayNotify_v2.0 --add-data "nacos.ico;." main.py
 # 命令窗内运行(带日志)
 .\dist\TrayNotify_v2.0.exe
 ```
 
+产物名与当前版本无关，可随意命名。仓库根目录的 `*.spec` 是历史遗留配置，名称同样与版本无关，正式发布不使用。
 
-
-2. **IExpress/SED**: `NacosTray.sed`（或 `_make.sed`，会加自定义 Python PATH）。需 `iexpress.exe`。生成 `output/NacosTray.exe`。
-   `Launcher.cs` 是 C# 自解压启动器，从 exe 末尾读取 zip 解压到 `%TEMP%\NacosTray`，找 `pythonw.exe` 启动 `main.py`。
-
-
+正式 Release 资产只由 `.github/workflows/release.yml` 按标签生成：`TrayNotify_<tag>.exe` 与 `SHA256SUMS.txt`。
 
 ## 架构
 
@@ -38,7 +35,7 @@ pyinstaller --onefile --console --name TrayNotify_v2.0 --add-data "nacos.ico;." 
 | `jenkins_client.py` | Jenkins REST 客户端（Basic Auth）。递归展开文件夹/多分支，读取 `lastBuild` 与 `changeSet`，筛选有效提交。 |
 | `jenkins_monitor.py` | Jenkins 独立轮询线程：基线、构建开始/结束事件、提交去重、连接失败降级，状态写 `jenkins_state.json`。 |
 | `notifier.py` | 通知中心与三种自绘气泡（卡片浮窗、强调渐变、极简横幅）；默认样式走系统托盘气泡。跟随主题语义色。 |
-| `update_check.py` | 查询官方仓库 `janycode/nacos-tray` 的最新稳定 Release：semver 比较、草稿/预发布/缺资产/非 HTTPS 一律不可更新。仅 `urllib`，读系统代理。 |
+| `update_check.py` | 查询官方仓库 `janycode/nacos-tray` 的 Release 列表，按语义版本取最高正式版本：草稿/预发布/缺资产/非 HTTPS 一律不可更新。仅 `urllib`，读系统代理。 |
 | `update_prompt.py` | 自动检查节奏（以上次成功为基准 24 小时）、提示抑制（稍后 24 小时 / 跳过当前版本）与安装入口。状态写 `update_state.json`。 |
 | `update_download.py` | 后台线程下载 `TrayNotify_<tag>.exe` 与 `SHA256SUMS.txt`，流式计算 SHA256 比对；任何失败删除临时目录，不碰当前 exe。 |
 | `update_install.py` | 安装门禁（源码模式不替换）、5 秒可取消倒计时、生成隐藏 PowerShell 临时助手完成备份/替换/回滚/重启。 |
@@ -58,7 +55,7 @@ pyinstaller --onefile --console --name TrayNotify_v2.0 --add-data "nacos.ico;." 
 - **菜单回调 lambda**: `lambda s=inst: ...` 默认参数捕获模式避免闭包晚绑定问题。
 - **线程安全**: `tray.py` 在守护线程中运行消息循环；Nacos 与 Jenkins 各自独立轮询线程，UI 更新通过 `root.after` 回主线程。
 - **配置分区**: `config.json` 内 `nacos` / `jenkins` / `notify` 子对象；备注与免打扰按 `nacos` / `jenkins` 命名空间存储。
-- **视图模式**: `view_mode` 为 Nacos 与 Jenkins 共用；两者各自实现表格/卡片渲染（Jenkins 卡片按 Job 父路径分组，配置键 `jenkins_card_fields`）。
+- **视图模式**: `view_mode` 为 Nacos 与 Jenkins 共用；两者各自实现表格/卡片渲染（Jenkins 卡片一个 Job 一张，顺序同托盘弹窗，配置键 `jenkins_card_fields`）。
 - **`data/` 目录**: 旧版遗留；当前配置位于 `.tray-notify`。
 - **更新接入点**: 启动时 `_start_update_timers()` 同时恢复自动检查（3 秒后按 `last_success_at` 排程，到期才走 `start_update_check(manual=False)`）与稍后提醒（按持久化的 `snooze_until` 排程）；提醒到期若没有可用缓存结果会补查一次，不受 24 小时限制。手动检查在「关于」页，两者共用 `begin_check()`，同一时刻最多一个任务。失败不推进基准时间，后台线程无法回主线程时只调 `abort_check()`。
 - **更新状态文件**: `.tray-notify/update_state.json`（`last_success_at` / `snooze_until` / `skipped_version`）；`.tray-notify/update-error.json` 由助手写入、旧版启动时 `_report_failed_update()` 读取并删除，只提示一次。
